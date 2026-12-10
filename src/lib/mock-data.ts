@@ -2,7 +2,7 @@ import type { Locale } from "@/i18n/dictionaries";
 import { getNoteAliases } from "@/lib/md/frontmatter";
 
 /** Shapes mirror SPEC §4 (Supabase tables) so the backend can slot in later. */
-export type SourceKind = "note" | "pdf" | "image" | "exam" | "media";
+export type SourceKind = "note" | "pdf" | "image" | "exam" | "media" | "attempt";
 
 export interface Source {
   id: string;

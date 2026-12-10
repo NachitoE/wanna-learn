@@ -173,6 +173,27 @@ function toPayload(items: EditableItem[]) {
  *  source belongs to an exam via its `examen/<slug>` tag — users only
  *  see exam names and numbered attempts, never the raw tag. */
 const EXAM_TAG_PREFIX = "examen/";
+/** Exam paper (consigna) marker: the paper attached to an exam entity.
+ *  A paper is NEVER an attempt and is never numbered/analyzed as one. */
+const EXAM_PAPER_TAG = "rol/consigna";
+
+function hasExamPaperTag(tags: readonly string[] | undefined): boolean {
+  return (tags ?? []).some((tag) => tag.toLowerCase() === EXAM_PAPER_TAG);
+}
+
+/** Paper vs attempt, defensive across the store's `attempt` kind:
+ *  kind `exam` WITH `rol/consigna` is the paper; kind `attempt`
+ *  (or legacy kind `exam`) WITHOUT the tag is an attempt. The tag wins
+ *  over kind so a paper can never surface as a numbered attempt. */
+function isExamPaperSource(source: { kind: string; tags?: string[] }): boolean {
+  const kind = source.kind as string;
+  return (kind === "exam" || kind === "attempt") && hasExamPaperTag(source.tags);
+}
+
+function isExamAttemptSource(source: { kind: string; tags?: string[] }): boolean {
+  const kind = source.kind as string;
+  return (kind === "attempt" || kind === "exam") && !hasExamPaperTag(source.tags);
+}
 
 function slugifyExamName(name: string): string {
   return name
@@ -255,7 +276,7 @@ function SubjectExamsPageInner() {
       subject
         ? subject.topics.flatMap((topic) =>
             topic.sources
-              .filter((source) => source.kind === "exam")
+              .filter((source) => isExamPaperSource(source) || isExamAttemptSource(source))
               .map((source) => ({ ...source, topicTitle: topic.title })),
           )
         : [],
@@ -295,8 +316,9 @@ function SubjectExamsPageInner() {
     [effectiveExamSources],
   );
 
-  // Exams first (entities), attempts inside each; unassigned last.
-  // Attempts keep store order = chronological numbering (Intento 1, 2…).
+  // Exams first (entities): each group shows its paper (`rol/consigna`,
+  // unnumbered, no analyze action) in the header, then its attempts
+  // numbered in store order below; unassigned last.
   const examGroups = useMemo(() => {
     const bySlug = new Map<string | null, typeof effectiveExamSources>();
     for (const source of effectiveExamSources) {
@@ -305,12 +327,17 @@ function SubjectExamsPageInner() {
       list.push(source);
       bySlug.set(slug, list);
     }
+    const split = (slug: string | null, sources: typeof effectiveExamSources) => ({
+      slug,
+      papers: sources.filter(isExamPaperSource),
+      attempts: sources.filter(isExamAttemptSource),
+    });
     const named = [...bySlug.entries()]
       .filter(([slug]) => slug !== null)
       .sort(([a], [b]) => (a as string).localeCompare(b as string));
-    const groups = named.map(([slug, sources]) => ({ slug, sources }));
+    const groups = named.map(([slug, sources]) => split(slug, sources));
     const unassigned = bySlug.get(null);
-    if (unassigned) groups.push({ slug: null, sources: unassigned });
+    if (unassigned) groups.push(split(null, unassigned));
     return groups;
   }, [effectiveExamSources]);
 
@@ -552,7 +579,14 @@ function SubjectExamsPageInner() {
     id: string;
     title?: string;
     tags?: string[];
+    kind?: string;
   }) => {
+    // Papers are not attempts to reclassify here (their action is
+    // hidden in the UI; this guards any stray call too).
+    if (source.kind !== undefined && isExamPaperSource({ kind: source.kind, tags: source.tags })) {
+      return;
+    }
+    if (hasExamPaperTag(source.tags)) return;
     if (groupBusyId) return;
     setGroupBusyId(source.id);
     setGroupErrors((prev) => {
@@ -679,11 +713,47 @@ function SubjectExamsPageInner() {
                     {group.slug ? prettifyExamSlug(group.slug) : t.unassignedExam}
                   </h3>
                   <span className="rounded-full bg-zinc-200/70 px-2 py-0.5 text-xs font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                    {t.attemptsCount.replace("{count}", String(group.sources.length))}
+                    {t.attemptsCount.replace("{count}", String(group.attempts.length))}
                   </span>
                 </div>
+                {group.papers.length > 0 && (
+                  <div className="mt-3 space-y-2">
+                    {group.papers.map((paper) => (
+                      <article
+                        key={paper.id}
+                        className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-900/40"
+                      >
+                        <div>
+                          <p className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-full bg-zinc-900 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-white dark:bg-zinc-100 dark:text-zinc-900">
+                              {t.examPaper}
+                            </span>
+                            <span className="font-semibold">{paper.title}</span>
+                          </p>
+                          <p className="mt-1 text-xs text-zinc-500">
+                            {paper.topicTitle} ·{" "}
+                            {paper.status === "error"
+                              ? t.errorStatus
+                              : paper.status === "ready"
+                                ? t.ready
+                                : t.processing}
+                          </p>
+                        </div>
+                        <Link
+                          href={`/subjects/${subjectId}`}
+                          className={GHOST_BTN}
+                        >
+                          {t.openWorkspace}
+                        </Link>
+                      </article>
+                    ))}
+                  </div>
+                )}
+                {group.attempts.length === 0 ? (
+                  <p className="mt-3 text-sm text-zinc-500">{t.noAttemptsYet}</p>
+                ) : (
                 <div className="mt-3 space-y-3">
-                  {group.sources.map((source, attemptIndex) => {
+                  {group.attempts.map((source, attemptIndex) => {
                     const sourceError = analyzeErrors[source.id];
                     const busy = analyzingId === source.id;
                     const statusText =
@@ -779,6 +849,7 @@ function SubjectExamsPageInner() {
                     );
                   })}
                 </div>
+                )}
               </div>
             ))
           )}

@@ -332,6 +332,7 @@ const KIND_BY_TIPO: Record<string, SourceKind> = {
   pdf: "pdf",
   imagen: "image",
   examen: "exam",
+  intento: "attempt",
   media: "media",
 };
 
@@ -342,6 +343,7 @@ export const TIPO_BY_KIND: Record<string, string> = {
   pdf: "pdf",
   image: "imagen",
   exam: "examen",
+  attempt: "intento",
   media: "media",
 };
 

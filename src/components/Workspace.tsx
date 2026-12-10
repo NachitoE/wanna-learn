@@ -22,13 +22,19 @@ import {
 
 const KIND_KEYS: Record<
   SourceKind,
-  "sourceNote" | "sourcePdf" | "sourceImage" | "sourceExam" | "sourceMedia"
+  | "sourceNote"
+  | "sourcePdf"
+  | "sourceImage"
+  | "sourceExam"
+  | "sourceMedia"
+  | "sourceAttempt"
 > = {
   note: "sourceNote",
   pdf: "sourcePdf",
   image: "sourceImage",
   exam: "sourceExam",
   media: "sourceMedia",
+  attempt: "sourceAttempt",
 };
 
 type QuizTypeKey = "mcq" | "vf" | "fill";
@@ -95,7 +101,7 @@ type CtxMenuState = { sourceId: string; x: number; y: number };
 type ConfirmDeleteState = { sourceId: string; title: string; x: number; y: number };
 
 const CTX_MENU_W = 176;
-const CTX_MENU_H = 300;
+const CTX_MENU_H = 332;
 const CONFIRM_W = 264;
 const CONFIRM_H = 188;
 
@@ -149,6 +155,32 @@ function sourceMatchesFilter(
  *  is only an exam attempt when the user says so in the Exams section,
  *  never by detection). No separate DB entity: the tag is the group. */
 const EXAM_TAG_PREFIX = "examen/";
+/** Exam paper (consigna) marker: the paper attached to an exam entity.
+ *  A paper is NEVER an attempt and is never numbered as one. */
+const EXAM_PAPER_TAG = "rol/consigna";
+
+function hasExamPaperTag(tags: readonly string[] | undefined): boolean {
+  return (tags ?? []).some((tag) => tag.toLowerCase() === EXAM_PAPER_TAG);
+}
+
+/** Paper (consigna) vs attempt, defensive while the store's
+ *  kind `attempt` <-> tipo `intento` mapping lands concurrently:
+ *  kind `exam` WITH `rol/consigna` is the paper; kind `attempt`
+ *  (or legacy kind `exam`) WITHOUT the tag is an attempt. The tag wins
+ *  over kind so a paper can never surface as a numbered attempt. */
+function isExamPaperSource(source: { kind: string; tags?: string[] }): boolean {
+  const kind = source.kind as string;
+  return (kind === "exam" || kind === "attempt") && hasExamPaperTag(source.tags);
+}
+
+function isExamAttemptSource(source: { kind: string; tags?: string[] }): boolean {
+  const kind = source.kind as string;
+  return (kind === "attempt" || kind === "exam") && !hasExamPaperTag(source.tags);
+}
+
+function isExamFamilySource(source: { kind: string; tags?: string[] }): boolean {
+  return isExamPaperSource(source) || isExamAttemptSource(source);
+}
 
 type ExplorerTab = "topics" | "notes" | "pdfs" | "media" | "exams";
 
@@ -306,8 +338,20 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   const [newExamName, setNewExamName] = useState("");
   // "Upload attempt" from an exam row: opens the Exams config with that
   // exam preselected AND locked (not a free choice in that flow).
-  const [forcedExam, setForcedExam] = useState<{ slug: string; nonce: number } | null>(null);
+  const [forcedExam, setForcedExam] = useState<{
+    slug: string;
+    nonce: number;
+    fileKind?: "paper" | "attempt";
+  } | null>(null);
   const forcedNonceRef = useRef(0);
+  // Exams tab STATUS chips only (no attempt subtypes): derived from
+  // store fields alone — error attempts vs the rest. Analysis state
+  // (pending review / confirmed) is not loaded in the Workspace, so
+  // "not analyzed" here means no error and no analysis known in this
+  // surface; no pending/confirmed counts are faked.
+  const [examStatusFilter, setExamStatusFilter] = useState<
+    "all" | "notAnalyzed" | "error"
+  >("all");
   const [noteDraftTopicId, setNoteDraftTopicId] = useState<string | null>(null);
   const [noteTitle, setNoteTitle] = useState("");
   const [creatingNote, setCreatingNote] = useState(false);
@@ -538,6 +582,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
       setActiveTag(null);
       setSearchQuery("");
       setExplorerTab("topics");
+      setExamStatusFilter("all");
       try {
         window.localStorage.setItem(LAST_SUBJECT_KEY, subject.id);
       } catch {
@@ -786,6 +831,14 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   if (!subject) return <p className="p-8 text-sm">…</p>;
 
   const kindLabel = (kind: SourceKind) => t[KIND_KEYS[kind]];
+  // Paper vs attempt label per source: a consigna must never read as an
+  // attempt anywhere (topics tree, viewer header, meta panel).
+  const kindLabelForSource = (s: { kind: SourceKind; tags?: string[] }) =>
+    isExamPaperSource(s)
+      ? t.examPaper
+      : isExamAttemptSource(s)
+        ? t.sourceAttempt
+        : kindLabel(s.kind);
   const backlinks = selected ? findBacklinks(subject, selected.title) : [];
 
   const sourceById = new Map(allSources.map((s) => [s.id, s]));
@@ -795,14 +848,25 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   const ctxMenuSource = ctxMenu ? sourceById.get(ctxMenu.sourceId) : undefined;
 
   // Context-menu "Move to" destinations (DB tipos via the store's
-  // kind->tipo map). Move-to-Exam sends no tags, so it lands in the
-  // unassigned bucket until a group is assigned in the Exams UI.
-  const moveTargets: { kind: SourceKind; tipo: string; label: string }[] = [
+  // kind->tipo map). Media is NEVER a manual destination: it is an
+  // automatic category assigned by file type on upload, so there is no
+  // "Move to Media" item (and notes can never be moved there). The exam
+  // family splits in two: "Exam paper (consigna)" (tipo examen +
+  // rol/consigna tag) and "Exam attempt" (tipo intento, rol/consigna
+  // stripped) — a paper is never presented as an attempt. `kind` stays
+  // a plain string so this compiles before and after the store gains
+  // the `attempt` kind.
+  const moveTargets: {
+    kind: string;
+    tipo: string;
+    label: string;
+    examMode?: "paper" | "attempt";
+  }[] = [
     { kind: "note", tipo: TIPO_BY_KIND.note, label: t.moveToNote },
     { kind: "pdf", tipo: TIPO_BY_KIND.pdf, label: t.moveToPdf },
     { kind: "image", tipo: TIPO_BY_KIND.image, label: t.moveToImage },
-    { kind: "media", tipo: TIPO_BY_KIND.media, label: t.moveToMedia },
-    { kind: "exam", tipo: TIPO_BY_KIND.exam, label: t.moveToExam },
+    { kind: "exam", tipo: "examen", label: t.moveToExamPaper, examMode: "paper" },
+    { kind: "attempt", tipo: "intento", label: t.moveToAttempt, examMode: "attempt" },
   ];
   // Only real (UUID) fuentes can be reclassified via PATCH; local demo
   // sources keep the items present but disabled.
@@ -822,9 +886,13 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
 
   // Explorer kind filter for the by-type tabs (topics shows everything;
   // exams renders its own grouped view instead of the tema tree).
-  // Membership: Notas=note; PDFs=pdf only; Media=media+image (photos live
-  // there); Exams=exam kinds (exam precedence: an `examen/<slug>` attempt
-  // uploaded as image/PDF is kind=exam, so it never leaks into Media/PDFs).
+  // Membership is by KIND only (tags never grant membership): Notas=note
+  // ONLY; PDFs=pdf only; Media=media+image AUTOMATIC-only (assigned by
+  // file type on upload — png/jpeg/webp/gif arrive as `image` or `media`
+  // depending on the upload path, both belong; a `note` NEVER appears
+  // there, even if its tags say media); Exams=exam kinds (exam
+  // precedence: an `examen/<slug>` attempt uploaded as image/PDF is
+  // kind=exam, so it never leaks into Media/PDFs).
   const matchesExplorerTab = (s: Source): boolean =>
     explorerTab === "topics" ||
     explorerTab === "exams" ||
@@ -832,12 +900,18 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     (explorerTab === "pdfs" && s.kind === "pdf") ||
     (explorerTab === "media" && (s.kind === "media" || s.kind === "image"));
 
-  // Exams tab groups: by `examen/<slug>` tag, unassigned attempts last.
-  // Attempts keep store order (chronological-ish; Source carries no date).
+  // Exams tab groups: by `examen/<slug>` tag, unassigned last. Each
+  // group splits into its paper (`rol/consigna`, shown unnumbered in the
+  // header) and its attempts (numbered in store order below it).
   const visibleExamSources = allSources.filter(
-    (s) => s.kind === "exam" && sourceMatchesFilter(s, activeTag, searchQuery),
+    (s) => isExamFamilySource(s) && sourceMatchesFilter(s, activeTag, searchQuery),
   );
-  const examGroups: { slug: string | null; sources: typeof visibleExamSources }[] = (() => {
+  type ExamGroup = {
+    slug: string | null;
+    papers: typeof visibleExamSources;
+    attempts: typeof visibleExamSources;
+  };
+  const examGroups: ExamGroup[] = (() => {
     const bySlug = new Map<string | null, typeof visibleExamSources>();
     for (const s of visibleExamSources) {
       const slug = examSlugFromTags(s.tags);
@@ -845,20 +919,37 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
       list.push(s);
       bySlug.set(slug, list);
     }
+    const split = (slug: string | null, sources: typeof visibleExamSources): ExamGroup => ({
+      slug,
+      papers: sources.filter(isExamPaperSource),
+      attempts: sources
+        .filter(isExamAttemptSource)
+        .filter((s) =>
+          examStatusFilter === "all"
+            ? true
+            : examStatusFilter === "error"
+              ? isFailedSource(s)
+              : !isFailedSource(s),
+        ),
+    });
     const named = [...bySlug.entries()]
       .filter(([slug]) => slug !== null)
       .sort(([a], [b]) => (a as string).localeCompare(b as string))
-      .map(([slug, sources]) => ({ slug, sources }));
+      .map(([slug, sources]) => split(slug, sources));
     // Exams created by name with no attempt yet still list as entities
     // (hidden while a search/tag filter is active).
     const localSlugs = activeTag || searchQuery.trim() ? [] : localExamSlugs;
     for (const slug of localSlugs) {
-      if (!named.some((g) => g.slug === slug)) named.push({ slug, sources: [] });
+      if (!named.some((g) => g.slug === slug)) named.push({ slug, papers: [], attempts: [] });
     }
     named.sort((a, b) => (a.slug as string).localeCompare(b.slug as string));
     const unassigned = bySlug.get(null);
-    if (unassigned) named.push({ slug: null, sources: unassigned });
-    return named;
+    if (unassigned) named.push(split(null, unassigned));
+    // Under a status chip, groups with no matching attempt hide entirely
+    // (a paper alone does not keep a group under an attempt filter).
+    return examStatusFilter === "all"
+      ? named
+      : named.filter((g) => g.attempts.length > 0);
   })();
 
   const doOpenSource = (id: string) => {
@@ -973,17 +1064,25 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   // original-file viewer entry is dropped, the menu closes and a store
   // refresh re-filters the tabs immediately; on failure the menu stays
   // open with a plain error.
-  const handleReclassifySource = async (sourceId: string, tipo: string) => {
+  const handleReclassifySource = async (sourceId: string, tipo: string, tags?: string[]) => {
     const src = sourceById.get(sourceId);
     if (!src || moveBusyId || !isUuid(sourceId)) return;
-    if (TIPO_BY_KIND[src.kind] === tipo) return;
+    if (tags !== undefined) {
+      // Paper <-> attempt moves can keep the same tipo (legacy exam
+      // attempt -> paper adds only the rol/consigna tag): no-op only
+      // when the source already sits in exactly that state.
+      if (tipo === "examen" && isExamPaperSource(src)) return;
+      if (tipo === "intento" && isExamAttemptSource(src)) return;
+    } else if (TIPO_BY_KIND[src.kind] === tipo) {
+      return;
+    }
     setMoveBusyId(sourceId);
     setMoveError(null);
     try {
       const res = await fetch(`/api/sources/${encodeURIComponent(sourceId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tipo }),
+        body: JSON.stringify(tags !== undefined ? { tipo, tags } : { tipo }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       sourceFileRequestedRef.current.delete(sourceId);
@@ -1002,11 +1101,33 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     }
   };
 
-  // "Not an exam attempt": truly reclassify out of `examen` (image-looking
-  // titles -> `imagen`, otherwise `pdf`), not just drop the group tag.
+  // Move to "Exam paper (consigna)": tipo `examen` AND the rol/consigna
+  // tag added explicitly, so the file renders as the exam's paper,
+  // never as a numbered attempt.
+  const handleMoveToExamPaper = (sourceId: string) => {
+    const src = sourceById.get(sourceId);
+    if (!src) return;
+    const tags = normalizeTagList([...(src.tags ?? []), EXAM_PAPER_TAG]);
+    void handleReclassifySource(sourceId, "examen", tags);
+  };
+
+  // Move to "Exam attempt": tipo `intento` with rol/consigna stripped
+  // explicitly (any `examen/<slug>` group tag is kept).
+  const handleMoveToExamAttempt = (sourceId: string) => {
+    const src = sourceById.get(sourceId);
+    if (!src) return;
+    const tags = normalizeTagList(src.tags ?? []).filter(
+      (tag) => tag.toLowerCase() !== EXAM_PAPER_TAG,
+    );
+    void handleReclassifySource(sourceId, "intento", tags);
+  };
+
+  // "Not an exam attempt": truly reclassify an ATTEMPT out of the exam
+  // family (image-looking titles -> `imagen`, otherwise `pdf`), not just
+  // drop the group tag. Papers never take this path.
   const handleNotAnExamAttempt = (sourceId: string) => {
     const src = sourceById.get(sourceId);
-    if (!src || src.kind !== "exam") return;
+    if (!src || !isExamAttemptSource(src)) return;
     void handleReclassifySource(sourceId, tipoForNotAnExamAttempt(src.title));
   };
 
@@ -1020,12 +1141,17 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     setNewExamOpen(false);
     setNewExamName("");
     forcedNonceRef.current += 1;
-    setForcedExam({ slug, nonce: forcedNonceRef.current });
+    setForcedExam({ slug, nonce: forcedNonceRef.current, fileKind: "attempt" });
   };
 
   const openUploadAttemptForExam = (slug: string) => {
     forcedNonceRef.current += 1;
-    setForcedExam({ slug, nonce: forcedNonceRef.current });
+    setForcedExam({ slug, nonce: forcedNonceRef.current, fileKind: "attempt" });
+  };
+
+  const openAttachExamPaperForExam = (slug: string) => {
+    forcedNonceRef.current += 1;
+    setForcedExam({ slug, nonce: forcedNonceRef.current, fileKind: "paper" });
   };
 
   const openDeleteConfirm = () => {
@@ -1846,8 +1972,33 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                     </form>
                   )}
                 </div>
+                <div className="mb-1.5 flex flex-wrap gap-1 px-0.5" role="group" aria-label={t.examsSection}>
+                  {(
+                    [
+                      ["all", t.examStatusAll],
+                      ["notAnalyzed", t.examStatusNotAnalyzed],
+                      ["error", t.examStatusError],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={examStatusFilter === value}
+                      onClick={() => setExamStatusFilter(value)}
+                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                        examStatusFilter === value
+                          ? "bg-blue-600 text-white hover:bg-blue-500 dark:bg-blue-500 dark:text-zinc-950"
+                          : "bg-zinc-200/70 text-zinc-600 hover:bg-zinc-300/70 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
                 {examGroups.length === 0 ? (
-                  <p className="px-1 py-1 text-[12px] text-zinc-500">{t.noSourcesYet}</p>
+                  <p className="px-1 py-1 text-[12px] text-zinc-500">
+                    {examStatusFilter === "all" ? t.noSourcesYet : t.noAttemptsYet}
+                  </p>
                 ) : (
                   examGroups.map((group) => (
                     <div key={group.slug ?? "__unassigned"} className="mb-2">
@@ -1856,20 +2007,69 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                           {group.slug ? prettifyExamSlug(group.slug) : t.unassignedExam}
                         </p>
                         <span className="shrink-0 rounded-full bg-zinc-200/70 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                          {t.attemptsCount.replace("{count}", String(group.sources.length))}
+                          {t.attemptsCount.replace("{count}", String(group.attempts.length))}
                         </span>
                         {group.slug && (
-                          <button
-                            type="button"
-                            onClick={() => openUploadAttemptForExam(group.slug as string)}
-                            className="shrink-0 rounded-sm px-1.5 py-0.5 text-[11px] font-medium text-blue-600 hover:bg-blue-600/10 hover:underline dark:text-blue-400"
-                          >
-                            {t.uploadAttempt}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openAttachExamPaperForExam(group.slug as string)}
+                              className="shrink-0 rounded-sm px-1.5 py-0.5 text-[11px] font-medium text-blue-600 hover:bg-blue-600/10 hover:underline dark:text-blue-400"
+                            >
+                              {t.attachExamPaper}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openUploadAttemptForExam(group.slug as string)}
+                              className="shrink-0 rounded-sm px-1.5 py-0.5 text-[11px] font-medium text-blue-600 hover:bg-blue-600/10 hover:underline dark:text-blue-400"
+                            >
+                              {t.uploadAttempt}
+                            </button>
+                          </>
                         )}
                       </div>
+                      {group.papers.map((paper) => (
+                        <div
+                          key={paper.id}
+                          className="ml-2"
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            openCtxMenuAt(paper.id, e.clientX, e.clientY);
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openSource(paper.id)}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              openCtxMenuAt(paper.id, e.clientX, e.clientY);
+                            }}
+                            title={paper.title}
+                            className={`flex w-full items-center gap-1.5 rounded-sm px-1.5 py-1 text-left text-[13px] leading-5 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
+                              selected?.id === paper.id
+                                ? "bg-blue-600/10 font-medium text-blue-700 dark:bg-blue-400/10 dark:text-blue-300"
+                                : "text-zinc-700 dark:text-zinc-300"
+                            }`}
+                          >
+                            <span className="shrink-0 rounded-full bg-zinc-900 px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide text-white dark:bg-zinc-100 dark:text-zinc-900">
+                              {t.examPaper}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate" title={paper.title}>
+                              {paper.title}
+                            </span>
+                            {isFailedSource(paper) && (
+                              <span aria-hidden="true" className="shrink-0 text-[11px] leading-none text-red-600 dark:text-red-400">
+                                ⚠
+                              </span>
+                            )}
+                          </button>
+                        </div>
+                      ))}
+                      {group.attempts.length === 0 ? (
+                        <p className="ml-2 px-1.5 py-1 text-[12px] text-zinc-500">{t.noAttemptsYet}</p>
+                      ) : (
                       <ul className="space-y-px border-l border-zinc-200 pl-2 ml-2 dark:border-zinc-800">
-                        {group.sources.map((source, attemptIndex) => {
+                        {group.attempts.map((source, attemptIndex) => {
                         const tags = effectiveTags(source);
                         const failed = isFailedSource(source);
                         const failedError = failed ? failedErrorFor(source) : null;
@@ -1989,6 +2189,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                         );
                       })}
                       </ul>
+                      )}
                     </div>
                   ))
                 )}
@@ -2108,7 +2309,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                                 }`}
                               />
                               <span className="shrink-0 text-[10px] text-zinc-400">
-                                {kindLabel(source.kind)}
+                                {kindLabelForSource(source)}
                               </span>
                               <span className="flex min-w-0 flex-1 flex-col">
                                 <span className="flex min-w-0 items-center gap-1">
@@ -2351,7 +2552,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                         : "bg-zinc-200/70 dark:bg-zinc-800"
                     }`}
                   >
-                    {kindLabel(selected.kind)} · {statusLabelFor(selected)}
+                    {kindLabelForSource(selected)} · {statusLabelFor(selected)}
                   </span>
                   {isFailedSource(selected) && failedErrorFor(selected) && (
                     <span
@@ -2506,7 +2707,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                           <div className="grid grid-cols-[72px_1fr] items-center gap-2">
                             <span className="text-zinc-500">{t.metaKind}</span>
                             <span className="text-zinc-600 dark:text-zinc-300">
-                              {kindLabel(selected.kind)}
+                              {kindLabelForSource(selected)}
                             </span>
                           </div>
                         </div>
@@ -2599,7 +2800,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                   <p className="text-[13px] text-zinc-500">{t.loading}</p>
                 ) : (
                   <p className="rounded-sm border border-dashed border-zinc-300 p-4 text-[13px] text-zinc-500 dark:border-zinc-700">
-                    {selected.title} — {kindLabel(selected.kind)}
+                    {selected.title} — {kindLabelForSource(selected)}
                   </p>
                 )}
               </div>
@@ -2807,7 +3008,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                       {t.topics}: {selected.topicTitle}
                     </p>
                     <p>
-                      {kindLabel(selected.kind)} ·{" "}
+                      {kindLabelForSource(selected)} ·{" "}
                       {statusLabelFor(selected)}
                     </p>
                   </div>
@@ -2846,7 +3047,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                     : "bg-amber-400"
               }`}
             />
-            {kindLabel(selected.kind)} · {statusLabelFor(selected)}
+            {kindLabelForSource(selected)} · {statusLabelFor(selected)}
           </span>
         )}
         <span className="ml-auto flex items-center gap-3">
@@ -2901,7 +3102,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
           >
             {t.openWorkspace}
           </button>
-          {ctxMenuSource?.kind === "exam" && (
+          {ctxMenuSource && isExamAttemptSource(ctxMenuSource) && (
             <button
               type="button"
               role="menuitem"
@@ -2919,17 +3120,28 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                 {t.moveTo}
               </p>
               {moveTargets.map((target) => {
-                const isCurrent = ctxMenuSource.kind === target.kind;
+                const isCurrent =
+                  target.examMode === "paper"
+                    ? isExamPaperSource(ctxMenuSource)
+                    : target.examMode === "attempt"
+                      ? isExamAttemptSource(ctxMenuSource)
+                      : (ctxMenuSource.kind as string) === target.kind;
                 return (
                   <button
-                    key={target.kind}
+                    key={target.examMode ?? target.kind}
                     type="button"
                     role="menuitem"
                     aria-current={isCurrent ? "true" : undefined}
                     disabled={!canReclassify || moveBusyId !== null || isCurrent}
-                    onClick={() =>
-                      void handleReclassifySource(ctxMenu.sourceId, target.tipo)
-                    }
+                    onClick={() => {
+                      if (target.examMode === "paper") {
+                        handleMoveToExamPaper(ctxMenu.sourceId);
+                      } else if (target.examMode === "attempt") {
+                        handleMoveToExamAttempt(ctxMenu.sourceId);
+                      } else {
+                        void handleReclassifySource(ctxMenu.sourceId, target.tipo);
+                      }
+                    }}
                     className="block w-full rounded-sm px-2 py-1.5 text-left text-[13px] text-zinc-700 hover:bg-zinc-100 focus-visible:bg-zinc-100 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:focus-visible:bg-zinc-800"
                   >
                     {isCurrent ? "✓ " : ""}
@@ -3036,9 +3248,11 @@ type UploadPreset = "exam" | "pdfs" | "media";
 
 /**
  * Collapsible upload section (Obsidian-style sidebar area). Exams preset
- * forces `kind=examen`; PDFs preset lets the backend auto-detect
- * pdf/imagen from the sniffed mime. Config (tema, tags, title) is set
- * BEFORE sending; the file itself is picked via drag-drop or input.
+ * asks first what the file IS (exam paper vs my attempt) and sends
+ * `kind=examen` for a paper / `kind=intento` for an attempt; PDFs preset
+ * lets the backend auto-detect pdf/imagen from the sniffed mime. Config
+ * (tema, tags, title) is set BEFORE sending; the file itself is picked
+ * via drag-drop or input.
  */
 function UploadSection({
   preset,
@@ -3065,8 +3279,9 @@ function UploadSection({
   /** File dropped anywhere in the workspace, routed to this section:
    *  prefills the picker only — the user still confirms the config. */
   droppedFile?: { file: File; nonce: number } | null;
-  /** "Upload attempt" for a specific exam: preselects and locks it. */
-  forcedExam?: { slug: string; nonce: number } | null;
+  /** "Upload attempt" / "Attach exam paper" for a specific exam:
+   *  preselects and locks it, defaulting the paper/attempt choice. */
+  forcedExam?: { slug: string; nonce: number; fileKind?: "paper" | "attempt" } | null;
   onUploaded: (sourceId: string) => void;
 }) {
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -3086,6 +3301,11 @@ function UploadSection({
   const [examSlugSelect, setExamSlugSelect] = useState("");
   const [examNewName, setExamNewName] = useState("");
   const [examLocked, setExamLocked] = useState(false);
+  // Exams preset only: explicit paper-vs-attempt choice, asked BEFORE
+  // the file is picked so a consigna can never be registered as an
+  // attempt by default. Group buttons preselect it ("Attach exam
+  // paper" -> paper, "Upload attempt" -> attempt).
+  const [fileKind, setFileKind] = useState<"paper" | "attempt">("attempt");
   const isExamPreset = preset === "exam";
   const examSlug = isExamPreset
     ? slugifyExamName(examNewName.trim() ? examNewName : examSlugSelect)
@@ -3119,6 +3339,7 @@ function UploadSection({
     setExamSlugSelect(forcedExam.slug);
     setExamNewName("");
     setExamLocked(true);
+    setFileKind(forcedExam.fileKind ?? "attempt");
     setOpen(true);
   }
 
@@ -3136,15 +3357,25 @@ function UploadSection({
       form.append("file", file);
       form.append("materiaId", subjectId);
       if (temaId && isUuid(temaId)) form.append("temaId", temaId);
-      if (preset === "exam") form.append("kind", "examen");
+      if (preset === "exam") {
+        form.append("kind", fileKind === "paper" ? "examen" : "intento");
+      }
       const cleanTitle = uploadTitle.trim();
       if (cleanTitle) form.append("title", cleanTitle);
       const parsedTags = parseTagInput(tagsInput);
       // Exams: the chosen exam becomes the grouping tag `examen/<slug>`
-      // (prepended; kind stays examen). PDFs preset sends tags as-is.
+      // (prepended). A paper also carries `rol/consigna` right after it;
+      // an attempt never does, even if typed in the tags box. PDFs
+      // preset sends tags as-is.
       const tags =
         isExamPreset && examSlug
-          ? normalizeTagList([`${EXAM_TAG_PREFIX}${examSlug}`, ...parsedTags])
+          ? normalizeTagList([
+              `${EXAM_TAG_PREFIX}${examSlug}`,
+              ...(fileKind === "paper" ? [EXAM_PAPER_TAG] : []),
+              ...parsedTags.filter(
+                (tag) => fileKind === "paper" || tag.toLowerCase() !== EXAM_PAPER_TAG,
+              ),
+            ])
           : parsedTags;
       if (tags.length > 0) form.append("tags", tags.join(","));
 
@@ -3218,6 +3449,37 @@ function UploadSection({
                   an exam attempt only because the user says so. */}
               {isExamPreset && (
                 <div className="space-y-2">
+                  <fieldset disabled={uploading}>
+                    <legend className="mb-1 text-[11px] font-medium text-zinc-500">
+                      {t.thisFileIs}
+                    </legend>
+                    <div className="space-y-1">
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="radio"
+                          name={`${inputId}-filekind`}
+                          value="paper"
+                          checked={fileKind === "paper"}
+                          onChange={() => setFileKind("paper")}
+                          disabled={uploading}
+                          className="h-3.5 w-3.5 shrink-0"
+                        />
+                        <span>{t.examPaperOption}</span>
+                      </label>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="radio"
+                          name={`${inputId}-filekind`}
+                          value="attempt"
+                          checked={fileKind === "attempt"}
+                          onChange={() => setFileKind("attempt")}
+                          disabled={uploading}
+                          className="h-3.5 w-3.5 shrink-0"
+                        />
+                        <span>{t.myAttemptOption}</span>
+                      </label>
+                    </div>
+                  </fieldset>
                   <label className="block">
                     <span className="mb-1 block text-[11px] font-medium text-zinc-500">{t.exam}</span>
                     <select
@@ -3271,7 +3533,9 @@ function UploadSection({
                   {t.uploadDrop}
                 </label>
                 {isExamPreset && (
-                  <p className="mt-0.5 text-[11px] text-zinc-500">{t.attemptFileHint}</p>
+                  <p className="mt-0.5 text-[11px] text-zinc-500">
+                    {fileKind === "paper" ? t.examPaperFileHint : t.attemptFileHint}
+                  </p>
                 )}
                 <input
                   id={inputId}

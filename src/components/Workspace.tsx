@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useLocale } from "./LocaleProvider";
 import { LiveMarkdownEditor } from "./LiveMarkdownEditor";
-import { useSubjects } from "@/lib/store";
+import { TIPO_BY_KIND, useSubjects } from "@/lib/store";
 import type { Dictionary, Locale } from "@/i18n/dictionaries";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
@@ -95,7 +95,7 @@ type CtxMenuState = { sourceId: string; x: number; y: number };
 type ConfirmDeleteState = { sourceId: string; title: string; x: number; y: number };
 
 const CTX_MENU_W = 176;
-const CTX_MENU_H = 118;
+const CTX_MENU_H = 300;
 const CONFIRM_W = 264;
 const CONFIRM_H = 188;
 
@@ -175,6 +175,12 @@ function examSlugFromTags(tags: readonly string[] | undefined): string | null {
 function prettifyExamSlug(slug: string): string {
   const spaced = slug.replace(/-/g, " ").trim();
   return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : spaced;
+}
+
+/** Destination tipo for "Not an exam attempt": image-looking titles go
+ *  to `imagen`, everything else to `pdf` (server strips `examen/*`). */
+function tipoForNotAnExamAttempt(title: string): "pdf" | "imagen" {
+  return /\.(png|jpe?g|webp)$/i.test(title.trim()) ? "imagen" : "pdf";
 }
 
 function titleFromFilename(filename: string): string {
@@ -344,6 +350,10 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteState | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Move-to reclassification (PATCH {tipo}): busy guards double-clicks;
+  // the error stays inside the still-open context menu.
+  const [moveBusyId, setMoveBusyId] = useState<string | null>(null);
+  const [moveError, setMoveError] = useState<string | null>(null);
   const [prevSelectedIdForMenu, setPrevSelectedIdForMenu] = useState<string | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const confirmRef = useRef<HTMLDivElement | null>(null);
@@ -499,6 +509,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
       setCtxMenu(null);
       setConfirmDelete(null);
       setDeleteError(null);
+      setMoveError(null);
     }
   }
 
@@ -783,6 +794,20 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
 
   const ctxMenuSource = ctxMenu ? sourceById.get(ctxMenu.sourceId) : undefined;
 
+  // Context-menu "Move to" destinations (DB tipos via the store's
+  // kind->tipo map). Move-to-Exam sends no tags, so it lands in the
+  // unassigned bucket until a group is assigned in the Exams UI.
+  const moveTargets: { kind: SourceKind; tipo: string; label: string }[] = [
+    { kind: "note", tipo: TIPO_BY_KIND.note, label: t.moveToNote },
+    { kind: "pdf", tipo: TIPO_BY_KIND.pdf, label: t.moveToPdf },
+    { kind: "image", tipo: TIPO_BY_KIND.image, label: t.moveToImage },
+    { kind: "media", tipo: TIPO_BY_KIND.media, label: t.moveToMedia },
+    { kind: "exam", tipo: TIPO_BY_KIND.exam, label: t.moveToExam },
+  ];
+  // Only real (UUID) fuentes can be reclassified via PATCH; local demo
+  // sources keep the items present but disabled.
+  const canReclassify = ctxMenuSource ? isUuid(ctxMenuSource.id) : false;
+
   // Existing exam groups (slugs from `examen/<slug>` tags) for the Exams
   // upload config select. Derived from stored tags only.
   const examGroupSlugs = [
@@ -917,6 +942,8 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   const openCtxMenuAt = (sourceId: string, clientX: number, clientY: number) => {
     const pos = clampMenuPos(clientX, clientY, CTX_MENU_W, CTX_MENU_H);
     setDeleteError(null);
+    setMoveError(null);
+    setMoveBusyId(null);
     setConfirmDelete(null);
     setCtxMenu({ sourceId, x: pos.x, y: pos.y });
   };
@@ -925,6 +952,8 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     const rect = el.getBoundingClientRect();
     const pos = clampMenuPos(rect.right - CTX_MENU_W, rect.bottom + 4, CTX_MENU_W, CTX_MENU_H);
     setDeleteError(null);
+    setMoveError(null);
+    setMoveBusyId(null);
     setConfirmDelete(null);
     setCtxMenu({ sourceId, x: pos.x, y: pos.y });
   };
@@ -934,20 +963,51 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     setCtxMenu(null);
     setConfirmDelete(null);
     setDeleteError(null);
+    setMoveError(null);
     if (focusRow && id) sourceRowRefs.current.get(id)?.focus({ preventScroll: true });
   };
 
-  // Reclassify escape hatch: drop the `examen/<slug>` tag so the attempt
-  // leaves its exam group. PATCH only supports tema/tags (no tipo change),
-  // so the fuente stays kind=exam in the DB ("Sin examen asignado").
+  // Reclassify a fuente to another DB `tipo` (PATCH {tipo} only; the
+  // server strips `examen/*` tags when moving away from exams and leaves
+  // tags untouched when moving TO exams). On success the cached
+  // original-file viewer entry is dropped, the menu closes and a store
+  // refresh re-filters the tabs immediately; on failure the menu stays
+  // open with a plain error.
+  const handleReclassifySource = async (sourceId: string, tipo: string) => {
+    const src = sourceById.get(sourceId);
+    if (!src || moveBusyId || !isUuid(sourceId)) return;
+    if (TIPO_BY_KIND[src.kind] === tipo) return;
+    setMoveBusyId(sourceId);
+    setMoveError(null);
+    try {
+      const res = await fetch(`/api/sources/${encodeURIComponent(sourceId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tipo }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      sourceFileRequestedRef.current.delete(sourceId);
+      setSourceFileById((prev) => {
+        if (!prev[sourceId]) return prev;
+        const next = { ...prev };
+        delete next[sourceId];
+        return next;
+      });
+      closeCtxMenu(false);
+      setMoveBusyId(null);
+      await refreshSubjects().catch(() => undefined);
+    } catch {
+      setMoveBusyId(null);
+      setMoveError(t.reclassifyFailed);
+    }
+  };
+
+  // "Not an exam attempt": truly reclassify out of `examen` (image-looking
+  // titles -> `imagen`, otherwise `pdf`), not just drop the group tag.
   const handleNotAnExamAttempt = (sourceId: string) => {
     const src = sourceById.get(sourceId);
     if (!src || src.kind !== "exam") return;
-    const tags = (src.tags ?? []).filter(
-      (tag) => !tag.toLowerCase().startsWith(EXAM_TAG_PREFIX),
-    );
-    closeCtxMenu(false);
-    void updateSourceMeta(subject.id, src.id, { tags });
+    void handleReclassifySource(sourceId, tipoForNotAnExamAttempt(src.title));
   };
 
   // "New exam" is its own action (name only, no file): it establishes the
@@ -2845,11 +2905,39 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
             <button
               type="button"
               role="menuitem"
+              disabled={moveBusyId !== null}
               onClick={() => handleNotAnExamAttempt(ctxMenu.sourceId)}
-              className="block w-full rounded-sm px-2 py-1.5 text-left text-[13px] text-zinc-700 hover:bg-zinc-100 focus-visible:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:focus-visible:bg-zinc-800"
+              className="block w-full rounded-sm px-2 py-1.5 text-left text-[13px] text-zinc-700 hover:bg-zinc-100 focus-visible:bg-zinc-100 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:focus-visible:bg-zinc-800"
             >
               {t.notAnExamAttempt}
             </button>
+          )}
+          {ctxMenuSource && (
+            <>
+              <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
+              <p className="px-2 pb-0.5 pt-1 text-[11px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                {t.moveTo}
+              </p>
+              {moveTargets.map((target) => {
+                const isCurrent = ctxMenuSource.kind === target.kind;
+                return (
+                  <button
+                    key={target.kind}
+                    type="button"
+                    role="menuitem"
+                    aria-current={isCurrent ? "true" : undefined}
+                    disabled={!canReclassify || moveBusyId !== null || isCurrent}
+                    onClick={() =>
+                      void handleReclassifySource(ctxMenu.sourceId, target.tipo)
+                    }
+                    className="block w-full rounded-sm px-2 py-1.5 text-left text-[13px] text-zinc-700 hover:bg-zinc-100 focus-visible:bg-zinc-100 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:focus-visible:bg-zinc-800"
+                  >
+                    {isCurrent ? "✓ " : ""}
+                    {target.label}
+                  </button>
+                );
+              })}
+            </>
           )}
           <button
             type="button"
@@ -2859,6 +2947,14 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
           >
             {t.delete}
           </button>
+          {moveError && (
+            <p
+              role="alert"
+              className="px-2 py-1.5 text-[12px] text-red-600 dark:text-red-400"
+            >
+              {moveError}
+            </p>
+          )}
         </div>
       )}
 

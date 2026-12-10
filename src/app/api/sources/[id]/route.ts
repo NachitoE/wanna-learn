@@ -13,22 +13,37 @@ interface FuenteWithTags {
   materia_id: string;
   user_id: string;
   tema_id: string | null;
+  tipo?: string | null;
   tags?: string[] | null;
 }
 
+/** DB check set for `fuentes.tipo` (migrations 000000 + 000007 media). */
+const VALID_TIPOS = new Set(["nota", "pdf", "imagen", "examen", "media"]);
+const EXAM_TAG_PREFIX = "examen/";
+
 /**
  * PATCH /api/sources/[id]
- * Body: { temaId?: string | null, tags?: string[] }
+ * Body: { temaId?: string | null, tags?: string[], tipo?: string }
  *
- * Reassigns the fuente's tema and/or Obsidian-style tags. `null` temaId
- * clears the assignment; a provided temaId must belong to the same
- * materia (and user) as the fuente, otherwise 400. Omitted fields are
- * left untouched (an empty body is a no-op returning the current values).
+ * Reassigns the fuente's tema, Obsidian-style tags and/or DB `tipo`
+ * (`nota|pdf|imagen|examen|media`; anything else is a plain 400).
+ * `null` temaId clears the assignment; a provided temaId must belong to
+ * the same materia (and user) as the fuente, otherwise 400. Omitted
+ * fields are left untouched (an empty body is a no-op returning the
+ * current values).
+ *
+ * `tipo` reclassification: when tipo CHANGES to a non-`examen` tipo
+ * WITHOUT explicit `tags` in the same body, any `examen/*` tags are stripped in
+ * the same update (explicit tags win and are applied as-is instead).
+ * Moving TO `examen` without tags leaves tags untouched — assigning an
+ * exam group (`examen/<slug>` tag) stays the user's explicit action in
+ * the Exams UI, so such a fuente lands in the unassigned bucket. When
+ * `tipo` is absent, tema/tags behavior is unchanged.
  *
  * Responses:
- * - 200 `{ ok, id, temaId, tags }`
+ * - 200 `{ ok, id, temaId, tags, tipo }`
  * - 401 `{ ok:false, error }` unauthenticated, 404 fuente not found/not owned
- * - 400 invalid body / temaId not in the fuente's materia
+ * - 400 invalid body / temaId not in the fuente's materia / invalid tipo
  */
 export async function PATCH(
   request: Request,
@@ -55,6 +70,7 @@ export async function PATCH(
 
   const hasTemaId = Object.prototype.hasOwnProperty.call(body, "temaId");
   const hasTags = Object.prototype.hasOwnProperty.call(body, "tags");
+  const hasTipo = Object.prototype.hasOwnProperty.call(body, "tipo");
 
   // Load the fuente (own row only): `select("*")` so the not-yet-regenerated
   // `Database` types (no `tags` column yet) don't block reading it.
@@ -108,18 +124,44 @@ export async function PATCH(
     tags = normalizeTags(body.tags);
   }
 
-  const nextTemaId = hasTemaId ? temaId : (fuente.tema_id ?? null);
-  const nextTags = hasTags ? tags : normalizeTags(fuente.tags ?? []);
+  let tipo: string | undefined;
+  if (hasTipo) {
+    if (typeof body.tipo !== "string" || !VALID_TIPOS.has(body.tipo)) {
+      return jsonError(
+        400,
+        "tipo must be one of nota|pdf|imagen|examen|media"
+      );
+    }
+    tipo = body.tipo;
+  }
 
-  if (hasTemaId || hasTags) {
+  const currentTags = normalizeTags(fuente.tags ?? []);
+  // Reclassifying away from exams drops the exam group in the same
+  // update — unless the caller sent explicit tags, which win as-is.
+  // Moving to `examen` never touches tags (group assignment is explicit).
+  const stripExamTags =
+    hasTipo &&
+    tipo !== "examen" &&
+    tipo !== (fuente.tipo ?? null) &&
+    !hasTags;
+  const nextTemaId = hasTemaId ? temaId : (fuente.tema_id ?? null);
+  const nextTipo = hasTipo ? tipo : (fuente.tipo ?? null);
+  const nextTags = hasTags
+    ? (tags as string[])
+    : stripExamTags
+      ? currentTags.filter((tag) => !tag.startsWith(EXAM_TAG_PREFIX))
+      : currentTags;
+
+  if (hasTemaId || hasTags || hasTipo || stripExamTags) {
     const { error: updateError } = await supabase
       .from("fuentes")
       .update({
         ...(hasTemaId ? { tema_id: nextTemaId } : {}),
+        ...(hasTipo ? { tipo: nextTipo } : {}),
         // `tags` column exists in the DB (migration 000004_fuentes_tags)
         // but not in the generated `Database` types yet — regen types.ts
         // to drop this cast.
-        ...(hasTags ? { tags: nextTags } : {}),
+        ...(hasTags || stripExamTags ? { tags: nextTags } : {}),
       } as unknown as TablesUpdate<"fuentes">)
       .eq("id", fuente.id)
       .eq("user_id", user.id);
@@ -131,6 +173,7 @@ export async function PATCH(
     id: fuente.id,
     temaId: nextTemaId,
     tags: nextTags,
+    tipo: nextTipo,
   });
 }
 

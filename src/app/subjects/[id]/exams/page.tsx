@@ -198,6 +198,13 @@ function prettifyExamSlug(slug: string): string {
   return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : spaced;
 }
 
+/** Destination tipo for "Not an exam attempt": an image-looking title
+ *  goes to Imagen, everything else to PDF. The server strips any
+ *  `examen/*` tags in the same PATCH when no tags are sent. */
+function tipoForNotAnExamAttempt(title: string | undefined): "pdf" | "imagen" {
+  return /\.(png|jpe?g|webp)$/i.test((title ?? "").trim()) ? "imagen" : "pdf";
+}
+
 async function readJson(res: Response): Promise<Record<string, unknown>> {
   try {
     const data: unknown = await res.json();
@@ -258,16 +265,21 @@ function SubjectExamsPageInner() {
   // Local tag overrides after an assign/remove PATCH: regroup instantly
   // from local state, then the store refresh reconciles with the DB.
   const [tagOverrides, setTagOverrides] = useState<Record<string, string[]>>({});
+  // Ids reclassified out of `examen` (PATCH tipo ok): hidden locally at
+  // once, then the store refresh reconciles their new kind from the DB.
+  const [reclassifiedIds, setReclassifiedIds] = useState<Set<string>>(new Set());
   const [assignNames, setAssignNames] = useState<Record<string, string>>({});
   const [groupBusyId, setGroupBusyId] = useState<string | null>(null);
   const [groupErrors, setGroupErrors] = useState<Record<string, string>>({});
 
   const effectiveExamSources = useMemo(
     () =>
-      examSources.map((source) =>
-        tagOverrides[source.id] ? { ...source, tags: tagOverrides[source.id] } : source,
-      ),
-    [examSources, tagOverrides],
+      examSources
+        .filter((source) => !reclassifiedIds.has(source.id))
+        .map((source) =>
+          tagOverrides[source.id] ? { ...source, tags: tagOverrides[source.id] } : source,
+        ),
+    [examSources, tagOverrides, reclassifiedIds],
   );
 
   const existingExamSlugs = useMemo(
@@ -531,12 +543,43 @@ function SubjectExamsPageInner() {
     void patchAttemptTags(source, [...current, `${EXAM_TAG_PREFIX}${slug}`]);
   };
 
-  const removeAttemptFromExam = (source: { id: string; tags?: string[] }) => {
+  // "Not an exam attempt": truly reclassify the fuente out of `examen`
+  // (PATCH {tipo} only — the server strips `examen/*` tags in the same
+  // update when no tags are sent), so it lands in PDFs/Media instead of
+  // lingering as an unassigned exam attempt. Destination follows the
+  // title extension: image -> `imagen`, otherwise `pdf`.
+  const reclassifyNotAttempt = async (source: {
+    id: string;
+    title?: string;
+    tags?: string[];
+  }) => {
     if (groupBusyId) return;
-    const next = (source.tags ?? []).filter(
-      (tag) => !tag.toLowerCase().startsWith(EXAM_TAG_PREFIX),
-    );
-    void patchAttemptTags(source, next);
+    setGroupBusyId(source.id);
+    setGroupErrors((prev) => {
+      const next = { ...prev };
+      delete next[source.id];
+      return next;
+    });
+    try {
+      const res = await fetch(`/api/sources/${source.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tipo: tipoForNotAnExamAttempt(source.title) }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setReclassifiedIds((prev) => new Set(prev).add(source.id));
+      setTagOverrides((prev) => {
+        if (!prev[source.id]) return prev;
+        const next = { ...prev };
+        delete next[source.id];
+        return next;
+      });
+      await refreshSubjects().catch(() => undefined);
+    } catch {
+      setGroupErrors((prev) => ({ ...prev, [source.id]: t.reclassifyFailed }));
+    } finally {
+      setGroupBusyId(null);
+    }
   };
 
   const renderApiError = (error: ExamApiError, genericKey: LabKey) => (
@@ -714,7 +757,7 @@ function SubjectExamsPageInner() {
                           <div className="mt-3">
                             <button
                               type="button"
-                              onClick={() => removeAttemptFromExam(source)}
+                              onClick={() => void reclassifyNotAttempt(source)}
                               disabled={groupBusyId !== null}
                               className={GHOST_BTN}
                             >

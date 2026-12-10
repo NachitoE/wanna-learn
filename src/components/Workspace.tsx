@@ -10,6 +10,14 @@ import type { Dictionary } from "@/i18n/dictionaries";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { findBacklinks, type Source, type SourceKind } from "@/lib/mock-data";
+import {
+  extractInlineTags,
+  normalizeTagList,
+  parseFrontmatter,
+  serializeFrontmatter,
+  unionTags,
+  type FrontmatterMeta,
+} from "@/lib/md/frontmatter";
 
 const KIND_KEYS: Record<SourceKind, "sourceNote" | "sourcePdf" | "sourceImage" | "sourceExam"> = {
   note: "sourceNote",
@@ -27,52 +35,18 @@ const RIBBON_BTN_ACTIVE =
 
 const LAST_SUBJECT_KEY = "wl-last-subject";
 
-/** Parse a tags input (comma/space separated, `#` stripped) into a clean,
- *  deduped list. Shared by the upload config and the source meta panel. */
+/** Parse a tags input into the backend-normalized list (trim, strip `#`,
+ *  lowercase, dedupe, cap). Shared by upload config and meta panels. */
 function parseTagInput(value: string): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const part of value.split(/[\s,]+/)) {
-    const tag = part.trim().replace(/^#+/, "");
-    const key = tag.toLowerCase();
-    if (!tag || seen.has(key)) continue;
-    seen.add(key);
-    result.push(tag);
-  }
-  return result;
+  return normalizeTagList(value);
 }
 
-/** Inline `#tag` tokens in a note body (read-only, Obsidian-style).
- *  `# Heading` does not match (space after `#`); `#tag` does. */
-function inlineTagsFromBody(body: string | undefined): string[] {
-  if (!body) return [];
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const match of body.matchAll(/(?:^|\s)#([A-Za-z0-9][A-Za-z0-9_/-]*)/g)) {
-    const tag = match[1];
-    const key = tag.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(tag);
-  }
-  return result;
-}
-
-/** Stored tags merged with inline `#tags` from the note body (body wins
- *  for live typing when a draft is passed). Deduped case-insensitively;
- *  stored spelling is kept first. */
+/** Union of a note's tags: frontmatter `tags:` + inline `#tags` in the
+ *  body + stored DB tags. `bodyOverride` is the full draft md (with
+ *  frontmatter) while typing. */
 function effectiveTags(source: Source, bodyOverride?: string): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  const push = (tag: string) => {
-    const key = tag.toLowerCase();
-    if (!tag || seen.has(key)) return;
-    seen.add(key);
-    result.push(tag);
-  };
-  for (const tag of parseTagInput((source.tags ?? []).join(", "))) push(tag);
-  for (const tag of inlineTagsFromBody(bodyOverride ?? source.body)) push(tag);
-  return result;
+  const parsed = parseFrontmatter(bodyOverride ?? source.body ?? "");
+  return unionTags(normalizeTagList(parsed.meta.tags), extractInlineTags(parsed.body), source.tags);
 }
 
 /** Explorer filter: active tag (exact, case-insensitive) + free search. */
@@ -104,13 +78,20 @@ function isAllowedUpload(file: File): boolean {
   );
 }
 
-export function Workspace() {
+/**
+ * Obsidian-style workspace frame. `subjectId` prop is the override used
+ * by the root route ("/"), which has no `[id]` param; on
+ * `/subjects/[id]` routes the param is the source of truth. Ribbon
+ * switcher navigation always goes through `/subjects/[id]` routes.
+ */
+export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } = {}) {
   const { t, locale } = useLocale();
   const router = useRouter();
   const params = useParams<{ id: string }>();
-  const subjectId = params.id;
+  const subjectId = subjectIdProp ?? params.id;
   const {
     subjects,
+    addSubject,
     updateSourceBody,
     createTopic,
     createSourceNote,
@@ -138,6 +119,8 @@ export function Workspace() {
   // Obsidian frame state (vault/workspace chrome)
   const [showExplorer, setShowExplorer] = useState(true);
   const [showWorkspaces, setShowWorkspaces] = useState(false);
+  const [newWorkspaceName, setNewWorkspaceName] = useState("");
+  const [creatingWorkspace, setCreatingWorkspace] = useState(false);
   const [showBacklinks, setShowBacklinks] = useState(true);
   const [openTabIds, setOpenTabIds] = useState<string[]>([]);
   const [collapsedTopics, setCollapsedTopics] = useState<Set<string>>(new Set());
@@ -158,6 +141,12 @@ export function Workspace() {
   const [metaSaving, setMetaSaving] = useState(false);
   const [metaSaved, setMetaSaved] = useState(false);
   const metaSourceIdRef = useRef<string | null>(null);
+  // Note Properties (frontmatter view above the editor) + editor focus
+  // right after creating a note.
+  const [propsOpen, setPropsOpen] = useState(true);
+  const [propsTagInput, setPropsTagInput] = useState("");
+  const [pendingEditorFocusId, setPendingEditorFocusId] = useState<string | null>(null);
+  const tagSyncRef = useRef<{ sourceId: string | null; sentKey: string }>({ sourceId: null, sentKey: "" });
   // Upload sections are enabled only with a session (the ingest API is
   // authenticated); anonymous users see a login hint instead.
   const [isAuthed, setIsAuthed] = useState(false);
@@ -235,6 +224,61 @@ export function Workspace() {
     }
   }, [selected]);
 
+  // Debounced inline-tag sync (remote notes): ~800ms after typing settles,
+  // newly appeared body `#tags` are PATCHed to the DB (union with
+  // frontmatter + stored). Additive only; the body is never rewritten.
+  useEffect(() => {
+    if (!subject || !selected || selected.kind !== "note" || !isAuthed || !isUuid(selected.id)) return;
+    if (draft === null) return;
+    const timer = window.setTimeout(() => {
+      const parsed = parseFrontmatter(draft);
+      const inline = extractInlineTags(parsed.body);
+      const stored = normalizeTagList(selected.tags);
+      if (!inline.some((tag) => !stored.includes(tag))) return;
+      const fmTags = normalizeTagList(parsed.meta.tags);
+      const union = unionTags(fmTags, inline, stored);
+      const key = union.join(",");
+      if (tagSyncRef.current.sourceId === selected.id && tagSyncRef.current.sentKey === key) return;
+      tagSyncRef.current = { sourceId: selected.id, sentKey: key };
+      // Keep the .md canonical too: rewrite the frontmatter tags list
+      // with the inline tags (Obsidian treats fm + inline as one set).
+      const fmUnion = unionTags(fmTags, inline);
+      if (fmUnion.join(",") !== fmTags.join(",")) {
+        setDraft(serializeFrontmatter({ ...parsed.meta, tags: fmUnion }, parsed.body));
+      }
+      void updateSourceMeta(subject.id, selected.id, { tags: union });
+    }, 800);
+    return () => window.clearTimeout(timer);
+    // draft drives timing; selected.tags re-read via closure on each run.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, selected?.id, isAuthed]);
+
+  // Cmd/Ctrl+N: start a new note in the selected source's topic (or the
+  // first topic) and focus the inline title input (autofocused on mount).
+  // Note: some browsers reserve Cmd/Ctrl+N for a new window and won't
+  // deliver the event — the "+" button remains the reliable path there.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "n") return;
+      e.preventDefault();
+      const topic =
+        subject?.topics.find((tp) => tp.id === selected?.topicId) ?? subject?.topics[0];
+      if (!topic) return;
+      setCollapsedTopics((prev) => {
+        if (!prev.has(topic.id)) return prev;
+        const next = new Set(prev);
+        next.delete(topic.id);
+        return next;
+      });
+      setCreateError(null);
+      setNoteDraftTopicId(topic.id);
+      setNoteTitle("");
+      setShowExplorer(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [subject, selected]);
+
   if (!subject) return <p className="p-8 text-sm">…</p>;
 
   const kindLabel = (kind: SourceKind) => t[KIND_KEYS[kind]];
@@ -279,7 +323,32 @@ export function Workspace() {
 
   const saveDraft = () => {
     if (!selected) return;
-    updateSourceBody(subject.id, selected.id, draft ?? selected.body ?? "", subjects);
+    let md = draft ?? selected.body ?? "";
+    // Inline #tags missing from the frontmatter are folded into it, so
+    // the saved .md itself stays canonical (not just the DB tags).
+    if (selected.kind === "note") {
+      const parsed = parseFrontmatter(md);
+      const fmTags = normalizeTagList(parsed.meta.tags);
+      const fmUnion = unionTags(fmTags, extractInlineTags(parsed.body));
+      if (fmUnion.join(",") !== fmTags.join(",")) {
+        md = serializeFrontmatter({ ...parsed.meta, tags: fmUnion }, parsed.body);
+        setDraft(md);
+      }
+    }
+    updateSourceBody(subject.id, selected.id, md, subjects);
+    // Saving also syncs tags: inline #tags typed in the body join the
+    // stored set (additive — removing a #tag never un-stores it).
+    if (selected.kind === "note") {
+      const parsed = parseFrontmatter(md);
+      const union = unionTags(
+        normalizeTagList(parsed.meta.tags),
+        extractInlineTags(parsed.body),
+        selected.tags,
+      );
+      if (union.join(",") !== normalizeTagList(selected.tags).join(",")) {
+        void updateSourceMeta(subject.id, selected.id, { tags: union });
+      }
+    }
     setSavedMsg(true);
     window.setTimeout(() => setSavedMsg(false), 2500);
   };
@@ -299,7 +368,13 @@ export function Workspace() {
 
   const handleCreateNote = async (topicId: string) => {
     const title = noteTitle.trim();
-    if (!title || creatingNote) return;
+    // Empty Enter cancels the inline input (no buttons, no modal).
+    if (!title) {
+      setNoteDraftTopicId(null);
+      setNoteTitle("");
+      return;
+    }
+    if (creatingNote) return;
     setCreatingNote(true);
     setCreateError(null);
     try {
@@ -309,6 +384,7 @@ export function Workspace() {
       expandTopic(topicId);
       setNoteDraftTopicId(null);
       setNoteTitle("");
+      setPendingEditorFocusId(newId);
       openSource(newId);
     } catch {
       setCreateError(t.createFailed);
@@ -319,7 +395,12 @@ export function Workspace() {
 
   const handleCreateTopic = async () => {
     const title = topicTitle.trim();
-    if (!title || creatingTopic) return;
+    if (!title) {
+      setNewTopicOpen(false);
+      setTopicTitle("");
+      return;
+    }
+    if (creatingTopic) return;
     setCreatingTopic(true);
     setCreateError(null);
     try {
@@ -334,6 +415,61 @@ export function Workspace() {
     } finally {
       setCreatingTopic(false);
     }
+  };
+
+  // --- Properties (frontmatter) editing for notes ---
+  // The md draft is rewritten (serializeFrontmatter) and the DB is kept
+  // in sync via updateSourceMeta (PATCH /api/sources/[id], optimistic).
+  const rewriteFrontmatter = (mutate: (meta: FrontmatterMeta) => FrontmatterMeta) => {
+    if (!selected || selected.kind !== "note") return null;
+    const parsed = parseFrontmatter(draft ?? selected.body ?? "");
+    setDraft(serializeFrontmatter(mutate({ ...parsed.meta }), parsed.body));
+    return parsed;
+  };
+
+  const commitPropTags = (tokens: string[]) => {
+    if (!selected) return;
+    const added = normalizeTagList(tokens);
+    if (added.length === 0) return;
+    const parsed = rewriteFrontmatter((meta) => ({
+      ...meta,
+      tags: unionTags(normalizeTagList(meta.tags), added),
+    }));
+    if (!parsed) return;
+    const inline = extractInlineTags(parsed.body);
+    void updateSourceMeta(subject.id, selected.id, {
+      tags: unionTags(normalizeTagList(parsed.meta.tags), added, inline, selected.tags),
+    });
+  };
+
+  const removePropTag = (tag: string) => {
+    if (!selected) return;
+    const key = tag.toLowerCase();
+    const parsed = rewriteFrontmatter((meta) => ({
+      ...meta,
+      tags: normalizeTagList(meta.tags).filter((t) => t !== key),
+    }));
+    if (!parsed) return;
+    // DB follows the frontmatter (minus the removed tag); a tag that
+    // still exists as an inline #tag in the body comes back via inline.
+    void updateSourceMeta(subject.id, selected.id, {
+      tags: unionTags(
+        normalizeTagList(parsed.meta.tags).filter((t) => t !== key),
+        extractInlineTags(parsed.body),
+      ),
+    });
+  };
+
+  const changePropTema = (topicId: string) => {
+    if (!selected) return;
+    const topic = subject.topics.find((tp) => tp.id === topicId);
+    rewriteFrontmatter((meta) => {
+      const next = { ...meta };
+      if (topic) next.tema = topic.title;
+      else delete next.tema;
+      return next;
+    });
+    void updateSourceMeta(subject.id, selected.id, { temaId: topicId || null });
   };
 
   const handleSaveMeta = async () => {
@@ -441,6 +577,18 @@ export function Workspace() {
     }
   };
 
+  // Properties (frontmatter) derivations for the selected note, from the
+  // live draft: editable chips = frontmatter ∪ stored; inline-only tags
+  // (body #tags not yet in either) render as a read-only sub-row.
+  const noteParsed = parseFrontmatter(draft ?? selected?.body ?? "");
+  const propEditableTags = unionTags(
+    normalizeTagList(noteParsed.meta.tags),
+    selected?.tags,
+  );
+  const propInlineOnlyTags = extractInlineTags(noteParsed.body).filter(
+    (tag) => !propEditableTags.includes(tag),
+  );
+
   return (
     <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col px-2 pt-2 pb-0 sm:px-3">
       <div className="flex min-h-0 flex-1 flex-col gap-2 lg:flex-row">
@@ -517,6 +665,16 @@ export function Workspace() {
               <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
                 {t.subjects}
               </p>
+              <Link
+                href="/"
+                onClick={() => setShowWorkspaces(false)}
+                className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-[13px] font-medium text-blue-700 hover:bg-zinc-100 dark:text-blue-300 dark:hover:bg-zinc-800"
+              >
+                <span className="truncate">{t.manageWorkspaces}</span>
+                <span aria-hidden="true" className="ml-auto text-xs text-zinc-400">
+                  ›
+                </span>
+              </Link>
               {subjects.map((s) => (
                 <Link
                   key={s.id}
@@ -537,6 +695,43 @@ export function Workspace() {
                   {s.id === subject.id && <span className="ml-auto text-xs">✓</span>}
                 </Link>
               ))}
+              {/* Create a workspace from the switcher and jump into it */}
+              <form
+                className="mt-1 flex items-center gap-1 border-t border-zinc-200 px-1 pt-2 dark:border-zinc-800"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const name = newWorkspaceName.trim();
+                  if (!name || creatingWorkspace) return;
+                  setCreatingWorkspace(true);
+                  void addSubject(name)
+                    .then((newId) => {
+                      setNewWorkspaceName("");
+                      setShowWorkspaces(false);
+                      if (newId) router.push(`/subjects/${newId}`);
+                    })
+                    .finally(() => setCreatingWorkspace(false));
+                }}
+              >
+                <label className="sr-only" htmlFor="switcher-new-workspace">
+                  {t.newWorkspace}
+                </label>
+                <input
+                  id="switcher-new-workspace"
+                  value={newWorkspaceName}
+                  onChange={(e) => setNewWorkspaceName(e.target.value)}
+                  placeholder={t.newWorkspace}
+                  disabled={creatingWorkspace}
+                  className="min-w-0 flex-1 rounded-sm border border-zinc-300 px-1.5 py-1 text-[13px] dark:border-zinc-700 dark:bg-zinc-900"
+                />
+                <button
+                  type="submit"
+                  disabled={creatingWorkspace || !newWorkspaceName.trim()}
+                  aria-label={t.newWorkspace}
+                  className="shrink-0 rounded-sm bg-zinc-900 px-2 py-1 text-[13px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+                >
+                  +
+                </button>
+              </form>
             </div>
           )}
         </aside>
@@ -544,11 +739,59 @@ export function Workspace() {
         {/* File explorer: Tema > Fuentes of THIS materia only */}
         {showExplorer && (
           <aside className="order-3 w-full shrink-0 rounded-sm border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-900/40 lg:order-2 lg:w-[260px]">
-            <p className="px-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
-              {t.sources}
-            </p>
-            <h1 className="px-1 text-sm font-semibold">{subject.name}</h1>
+            <div className="flex items-center pr-0.5">
+              <p className="px-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
+                {t.sources}
+              </p>
+              <button
+                type="button"
+                title={t.newTopic}
+                aria-label={t.newTopic}
+                aria-expanded={newTopicOpen}
+                onClick={() => {
+                  setCreateError(null);
+                  setNewTopicOpen((v) => !v);
+                  setTopicTitle("");
+                }}
+                className="ml-auto flex h-7 w-7 items-center justify-center rounded-sm text-base leading-none text-zinc-500 opacity-60 transition-opacity hover:bg-zinc-200 hover:text-zinc-900 hover:opacity-100 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              >
+                +
+              </button>
+            </div>
+            <h1 className="px-1 text-sm font-semibold">
+              <Link href="/" title={t.manageWorkspaces} className="hover:underline">
+                {subject.name}
+              </Link>
+            </h1>
             <p className="mb-2 px-1 text-[11px] text-zinc-500">{t.basedOnlyOn}</p>
+
+            {/* New topic: inline input only (Enter creates, Esc/empty cancels) */}
+            {newTopicOpen && (
+              <form
+                className="mb-1.5 flex items-center gap-1"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleCreateTopic();
+                }}
+              >
+                <label className="sr-only" htmlFor="new-topic-title">{t.topicTitlePlaceholder}</label>
+                <input
+                  id="new-topic-title"
+                  autoFocus
+                  value={topicTitle}
+                  onChange={(e) => setTopicTitle(e.target.value)}
+                  placeholder={t.topicTitlePlaceholder}
+                  disabled={creatingTopic}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setNewTopicOpen(false);
+                      setTopicTitle("");
+                    }
+                  }}
+                  className="min-w-0 flex-1 rounded-sm border border-zinc-300 px-1.5 py-1 text-[13px] dark:border-zinc-700 dark:bg-zinc-900"
+                />
+              </form>
+            )}
 
             {/* Search + active tag filter (combined) */}
             <label className="mb-1 block px-0.5">
@@ -610,7 +853,7 @@ export function Workspace() {
                         setNoteDraftTopicId(creatingHere ? null : topic.id);
                         setNoteTitle("");
                       }}
-                      className="shrink-0 rounded-sm px-1.5 py-0.5 text-[13px] leading-4 text-zinc-500 hover:bg-zinc-200 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-base leading-none text-zinc-500 opacity-60 transition-opacity hover:bg-zinc-200 hover:text-zinc-900 hover:opacity-100 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
                     >
                       +
                     </button>
@@ -639,24 +882,6 @@ export function Workspace() {
                         }}
                         className="min-w-0 flex-1 rounded-sm border border-zinc-300 px-1.5 py-1 text-[13px] dark:border-zinc-700 dark:bg-zinc-900"
                       />
-                      <button
-                        type="submit"
-                        disabled={creatingNote || !noteTitle.trim()}
-                        className="shrink-0 rounded-sm bg-zinc-900 px-2 py-1 text-[12px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
-                      >
-                        {t.create}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setNoteDraftTopicId(null);
-                          setNoteTitle("");
-                        }}
-                        aria-label={t.cancel}
-                        className="shrink-0 rounded-sm px-1.5 py-1 text-[12px] text-zinc-500 hover:bg-zinc-200 dark:text-zinc-400 dark:hover:bg-zinc-800"
-                      >
-                        ×
-                      </button>
                     </form>
                   )}
                   {!collapsed && (
@@ -705,63 +930,6 @@ export function Workspace() {
                 </div>
               );
             })}
-
-            {/* New topic */}
-            {newTopicOpen ? (
-              <form
-                className="mb-1 flex items-center gap-1"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void handleCreateTopic();
-                }}
-              >
-                <label className="sr-only" htmlFor="new-topic-title">{t.topicTitlePlaceholder}</label>
-                <input
-                  id="new-topic-title"
-                  autoFocus
-                  value={topicTitle}
-                  onChange={(e) => setTopicTitle(e.target.value)}
-                  placeholder={t.topicTitlePlaceholder}
-                  disabled={creatingTopic}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      setNewTopicOpen(false);
-                      setTopicTitle("");
-                    }
-                  }}
-                  className="min-w-0 flex-1 rounded-sm border border-zinc-300 px-1.5 py-1 text-[13px] dark:border-zinc-700 dark:bg-zinc-900"
-                />
-                <button
-                  type="submit"
-                  disabled={creatingTopic || !topicTitle.trim()}
-                  className="shrink-0 rounded-sm bg-zinc-900 px-2 py-1 text-[12px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
-                >
-                  {t.create}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNewTopicOpen(false);
-                    setTopicTitle("");
-                  }}
-                  aria-label={t.cancel}
-                  className="shrink-0 rounded-sm px-1.5 py-1 text-[12px] text-zinc-500 hover:bg-zinc-200 dark:text-zinc-400 dark:hover:bg-zinc-800"
-                >
-                  ×
-                </button>
-              </form>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setCreateError(null);
-                  setNewTopicOpen(true);
-                }}
-                className="mb-1 w-full rounded-sm px-1.5 py-1 text-left text-[12px] font-medium text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              >
-                + {t.newTopic}
-              </button>
-            )}
 
             {/* Upload sections (collapsible, Obsidian-style) */}
             <UploadSection
@@ -846,11 +1014,115 @@ export function Workspace() {
 
                 {selected.kind === "note" ? (
                   <>
+                    {/* Properties: frontmatter view, separated from the body.
+                        Tags here rewrite the frontmatter in md_content and
+                        PATCH the stored tags (both stay in sync). */}
+                    <div className="mb-3 rounded-sm border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900/60">
+                      <button
+                        type="button"
+                        onClick={() => setPropsOpen((v) => !v)}
+                        aria-expanded={propsOpen}
+                        className="flex w-full items-center justify-between rounded-sm px-3 py-1.5 text-left text-[12px] font-semibold text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        <span>{t.properties}</span>
+                        <span className="text-[10px] text-zinc-400">{propsOpen ? "▾" : "▸"}</span>
+                      </button>
+                      {propsOpen && (
+                        <div className="space-y-2 border-t border-zinc-200 px-3 py-2 text-[13px] dark:border-zinc-800">
+                          <label className="grid grid-cols-[72px_1fr] items-center gap-2">
+                            <span className="text-zinc-500">{t.uploadTopicLabel}</span>
+                            <select
+                              value={selected.topicId ?? ""}
+                              onChange={(e) => changePropTema(e.target.value)}
+                              className="w-full rounded-sm border border-zinc-300 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
+                            >
+                              <option value="">{t.noTopic}</option>
+                              {subject.topics.map((topic) => (
+                                <option key={topic.id} value={topic.id}>
+                                  {topic.title}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <div className="grid grid-cols-[72px_1fr] items-start gap-2">
+                            <span className="pt-0.5 text-zinc-500">{t.tagsLabel}</span>
+                            <div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {propEditableTags.map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="inline-flex items-center gap-0.5 rounded-full bg-blue-600/10 py-0.5 pl-2 pr-1 text-[11px] text-blue-700 dark:bg-blue-400/10 dark:text-blue-300"
+                                  >
+                                    {tag}
+                                    <button
+                                      type="button"
+                                      onClick={() => removePropTag(tag)}
+                                      aria-label={`${t.removeTag}: ${tag}`}
+                                      title={`${t.removeTag}: ${tag}`}
+                                      className="rounded-full px-0.5 leading-none hover:bg-blue-600/20 dark:hover:bg-blue-400/20"
+                                    >
+                                      ×
+                                    </button>
+                                  </span>
+                                ))}
+                                {/* Obsidian Properties style: plain tags separated
+                                    by commas, no `#` needed (a leading # is stripped
+                                    by normalization). Backspace on empty removes
+                                    the last chip. */}
+                                <input
+                                  value={propsTagInput}
+                                  onChange={(e) => {
+                                    const value = e.target.value;
+                                    if (value.includes(",")) {
+                                      const parts = value.split(",");
+                                      commitPropTags(parts.slice(0, -1));
+                                      setPropsTagInput(parts[parts.length - 1]);
+                                    } else {
+                                      setPropsTagInput(value);
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      commitPropTags(propsTagInput.split(","));
+                                      setPropsTagInput("");
+                                    } else if (
+                                      e.key === "Backspace" &&
+                                      propsTagInput === "" &&
+                                      propEditableTags.length > 0
+                                    ) {
+                                      e.preventDefault();
+                                      removePropTag(propEditableTags[propEditableTags.length - 1]);
+                                    }
+                                  }}
+                                  placeholder={t.uploadTagsPlaceholder}
+                                  aria-label={t.tagsLabel}
+                                  className="min-w-[7rem] flex-1 rounded-sm border border-zinc-300 px-1.5 py-0.5 text-[12px] dark:border-zinc-700 dark:bg-zinc-900"
+                                />
+                              </div>
+                              {propInlineOnlyTags.length > 0 && (
+                                <p className="mt-1 text-[11px] text-zinc-500">
+                                  {t.tagsLabel} · {t.tagsFromNote}:{" "}
+                                  {propInlineOnlyTags.map((tag) => `#${tag}`).join(" ")}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-[72px_1fr] items-center gap-2">
+                            <span className="text-zinc-500">{t.metaKind}</span>
+                            <span className="text-zinc-600 dark:text-zinc-300">
+                              {kindLabel(selected.kind)}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                     <LiveMarkdownEditor
                       key={selected.id}
                       value={draft ?? selected.body ?? ""}
                       onChange={setDraft}
                       ariaLabel={selected.title}
+                      autoFocus={pendingEditorFocusId === selected.id}
                     />
                     <div className="mt-2 flex items-center gap-3">
                       <button
@@ -992,8 +1264,10 @@ export function Workspace() {
             )}
           </div>
 
-          {/* Source meta: tema assignment + tags (Obsidian properties-style) */}
-          {selected && (
+          {/* Source details for NON-note sources only. Notes edit tema/tags
+              in the Properties (frontmatter) block above the editor —
+              one source of truth, no duplicate panel here. */}
+          {selected && selected.kind !== "note" && (
             <div className="rounded-sm border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-900/40">
               <p className="px-1 py-0.5 text-[13px] font-semibold">{t.sourceMeta}</p>
               <div className="mt-2 space-y-2 px-1 text-[13px]">
@@ -1021,25 +1295,6 @@ export function Workspace() {
                     className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
                   />
                 </label>
-                {selected.kind === "note" &&
-                  inlineTagsFromBody(draft ?? selected.body).length > 0 && (
-                    <div>
-                      <p className="mb-1 text-[11px] text-zinc-500">
-                        {t.tagsLabel} · {t.tagsFromNote}
-                      </p>
-                      <div className="flex flex-wrap gap-1">
-                        {inlineTagsFromBody(draft ?? selected.body).map((tag) => (
-                          <span
-                            key={tag.toLowerCase()}
-                            className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400"
-                            title={`${t.tagsFromNote}: #${tag}`}
-                          >
-                            #{tag}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
                 <div className="flex items-center gap-2">
                   <button
                     type="button"

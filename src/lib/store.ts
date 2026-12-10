@@ -602,23 +602,27 @@ export function useSubjects() {
     ensureRemoteSubscription();
   }, []);
 
-  const addSubject = (name: string) => {
+  // Returns the new subject id (or null on failure) so callers such as
+  // the workspace switcher can jump straight into the created workspace.
+  // Existing fire-and-forget callers are unaffected.
+  const addSubject = async (name: string): Promise<string | null> => {
     if (!isSupabaseConfigured) {
-      persistLocal([makeLocalSubject(name), ...getLocalSnapshot()]);
-      return;
+      const local = makeLocalSubject(name);
+      persistLocal([local, ...getLocalSnapshot()]);
+      return local.id;
     }
 
-    void (async () => {
-      try {
-        const supabase = createClient();
-        const {
-          data: { session },
-        } = await supabase.auth.getSession();
-        const userId = session?.user?.id;
-        if (!userId) {
-          persistLocal([makeLocalSubject(name), ...getLocalSnapshot()]);
-          return;
-        }
+    try {
+      const supabase = createClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      const userId = session?.user?.id;
+      if (!userId) {
+        const local = makeLocalSubject(name);
+        persistLocal([local, ...getLocalSnapshot()]);
+        return local.id;
+      }
 
         const { data: materiaData, error: materiaError } = await supabase
           .from("materias")
@@ -638,17 +642,20 @@ export function useSubjects() {
           console.warn("[store] Subject created without its default topic.", temaError);
         }
 
-        remoteSubjects = await fetchRemoteSubjects(supabase, userId);
-        remoteUserId = userId;
-        remoteSettled = true;
-        notifyListeners();
-      } catch (error) {
-        console.warn("[store] Failed to create the subject in Supabase; falling back to the local store.", error);
-        if (remoteSubjects === null) {
-          persistLocal([makeLocalSubject(name), ...getLocalSnapshot()]);
-        }
+      remoteSubjects = await fetchRemoteSubjects(supabase, userId);
+      remoteUserId = userId;
+      remoteSettled = true;
+      notifyListeners();
+      return materia.id;
+    } catch (error) {
+      console.warn("[store] Failed to create the subject in Supabase; falling back to the local store.", error);
+      if (remoteSubjects === null) {
+        const local = makeLocalSubject(name);
+        persistLocal([local, ...getLocalSnapshot()]);
+        return local.id;
       }
-    })();
+      return null;
+    }
   };
 
   const updateSourceBody = (
@@ -673,6 +680,24 @@ export function useSubjects() {
           console.warn("[store] Failed to save the source body in Supabase; rolling back.", err);
           remoteSubjects = previous;
           notifyListeners();
+          return;
+        }
+        // Save succeeded: (re)chunk/embed the note in the background.
+        // Fire-and-forget — failures (incl. 503 when AI/embeddings are
+        // not configured, and 401) never block or revert the save and
+        // never surface UI. This is the single reindex trigger per save
+        // (uploads already go through the ingest pipeline).
+        try {
+          const res = await fetch(`/api/sources/${sourceId}/reindex`, {
+            method: "POST",
+          });
+          if (!res.ok) {
+            console.warn(
+              `[store] POST /api/sources/${sourceId}/reindex responded ${res.status} (save kept).`,
+            );
+          }
+        } catch (err) {
+          console.warn("[store] Reindex request failed (save kept).", err);
         }
       })();
       return;

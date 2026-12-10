@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 /**
  * Obsidian-style Live Preview editor: ONE surface.
@@ -19,7 +19,17 @@ import { useEffect, useRef, type KeyboardEvent, type ReactNode } from "react";
  * - same wrapping: whitespace-pre-wrap + overflow-wrap:anywhere
  * - one fixed-height line box per source line in BOTH layers:
  *   headings, code, embeds etc. may change weight/colour/background ONLY —
- *   never font-size, padding or margins — or every line below would drift.
+ *   never padding or margins — or every line below would drift.
+ *
+ * Obsidian Live Preview behaviour:
+ * - On the caret (active) line, markdown markers (#, -, **, `, [[ ]], …)
+ *   show dimmed; on every other line they render fully TRANSPARENT.
+ *   Transparency changes colour only — the glyphs keep their monospace
+ *   widths in the backdrop, so caret alignment is unchanged.
+ * - Heading GLYPHS render larger (weight + font-size) inside the same
+ *   fixed line box in both layers (line-height + min-height never
+ *   change), so following lines never shift vertically; the textarea
+ *   itself stays text-sm for caret math.
  */
 
 const SHARED_TEXT_CLASSES =
@@ -29,6 +39,12 @@ const LINE_CLASSES =
   "min-h-7 whitespace-pre-wrap break-words [overflow-wrap:anywhere]";
 
 const MARKER_CLASS = "text-zinc-400 dark:text-zinc-600";
+/** Inactive-line markers: colour transparent, widths preserved. */
+const MARKER_HIDDEN_CLASS = "text-transparent";
+
+function markerClass(active: boolean): string {
+  return active ? MARKER_CLASS : MARKER_HIDDEN_CLASS;
+}
 
 const CODE_BG_CLASS = "bg-zinc-100/80 dark:bg-zinc-800/60";
 
@@ -36,11 +52,11 @@ const CODE_BG_CLASS = "bg-zinc-100/80 dark:bg-zinc-800/60";
 const INLINE_TOKEN_RE =
   /(\[\[[^\]\n]+\]\]|!\[[^\]]*\]\([^)\n]+\)|\[[^\]\n]+\]\([^)\n]+\)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\*[^*\n]+\*|_[^_\n]+_|\|)/g;
 
-function Dim({ children }: { children: ReactNode }) {
-  return <span className={MARKER_CLASS}>{children}</span>;
+function Dim({ children, active }: { children: ReactNode; active: boolean }) {
+  return <span className={markerClass(active)}>{children}</span>;
 }
 
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+function renderInline(text: string, keyPrefix: string, active: boolean): ReactNode[] {
   const parts = text.split(INLINE_TOKEN_RE).filter(Boolean);
   return parts.map((part, i) => {
     const key = `${keyPrefix}-${i}`;
@@ -51,11 +67,11 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       const pipe = inner.indexOf("|");
       return (
         <span key={key}>
-          <Dim>[[</Dim>
+          <Dim active={active}>[[</Dim>
           {pipe >= 0 ? (
             <>
-              <span className={MARKER_CLASS}>{inner.slice(0, pipe)}</span>
-              <Dim>|</Dim>
+              <span className={markerClass(active)}>{inner.slice(0, pipe)}</span>
+              <Dim active={active}>|</Dim>
               <span className="text-blue-600 underline decoration-blue-300 underline-offset-2 dark:text-blue-400 dark:decoration-blue-500">
                 {inner.slice(pipe + 1)}
               </span>
@@ -65,7 +81,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
               {inner}
             </span>
           )}
-          <Dim>]]</Dim>
+          <Dim active={active}>]]</Dim>
         </span>
       );
     }
@@ -88,13 +104,13 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       const sep = part.indexOf("](");
       return (
         <span key={key}>
-          <Dim>[</Dim>
+          <Dim active={active}>[</Dim>
           <span className="text-blue-600 underline decoration-blue-300 underline-offset-2 dark:text-blue-400 dark:decoration-blue-500">
             {part.slice(1, sep)}
           </span>
-          <Dim>](</Dim>
-          <span className={MARKER_CLASS}>{part.slice(sep + 2, -1)}</span>
-          <Dim>)</Dim>
+          <Dim active={active}>](</Dim>
+          <span className={markerClass(active)}>{part.slice(sep + 2, -1)}</span>
+          <Dim active={active}>)</Dim>
         </span>
       );
     }
@@ -103,9 +119,9 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return (
         <span key={key}>
-          <Dim>**</Dim>
+          <Dim active={active}>**</Dim>
           <strong className="font-bold">{part.slice(2, -2)}</strong>
-          <Dim>**</Dim>
+          <Dim active={active}>**</Dim>
         </span>
       );
     }
@@ -114,9 +130,9 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     if (part.startsWith("~~") && part.endsWith("~~") && part.length > 4) {
       return (
         <span key={key}>
-          <Dim>~~</Dim>
+          <Dim active={active}>~~</Dim>
           <s>{part.slice(2, -2)}</s>
-          <Dim>~~</Dim>
+          <Dim active={active}>~~</Dim>
         </span>
       );
     }
@@ -126,9 +142,9 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
       return (
         <span key={key}>
-          <Dim>`</Dim>
+          <Dim active={active}>`</Dim>
           <code className={`rounded-[2px] ${CODE_BG_CLASS}`}>{part.slice(1, -1)}</code>
-          <Dim>`</Dim>
+          <Dim active={active}>`</Dim>
         </span>
       );
     }
@@ -140,45 +156,53 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     ) {
       return (
         <span key={key}>
-          <Dim>{part[0]}</Dim>
+          <Dim active={active}>{part[0]}</Dim>
           <em className="italic">{part.slice(1, -1)}</em>
-          <Dim>{part[part.length - 1]}</Dim>
+          <Dim active={active}>{part[part.length - 1]}</Dim>
         </span>
       );
     }
 
     // Table pipe / plain text — colour only, same glyphs.
     if (part === "|") {
-      return <Dim key={key}>|</Dim>;
+      return <Dim key={key} active={active}>|</Dim>;
     }
     return <span key={key}>{part}</span>;
   });
 }
 
-function renderLineContent(line: string, keyPrefix: string): ReactNode {
-  // Horizontal rule: --- / *** / ___
+function renderLineContent(line: string, keyPrefix: string, active: boolean): ReactNode {
+  // Horizontal rule: --- / *** / ___ (also the frontmatter delimiters:
+  // dimmed on the active line, transparent elsewhere, like Obsidian).
   if (/^\s*([-*_])(\s*\1\s*){2,}$/.test(line)) {
-    return <span className={MARKER_CLASS}>{line}</span>;
+    return <span className={markerClass(active)}>{line}</span>;
   }
 
   // Table separator: | --- | :---: |
   if (/^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(line) && line.includes("---")) {
-    return <span className={MARKER_CLASS}>{line}</span>;
+    return <span className={markerClass(active)}>{line}</span>;
   }
 
-  // Heading: "# Title" — marker dimmed, title bold ONLY (same size).
+  // Heading: "# Title" — marker follows the active-line rule; the title
+  // glyphs render larger (Obsidian-like) but only inside the fixed line
+  // box, so no following line can shift vertically.
   const heading = line.match(/^(#{1,6})(\s+)(.*)$/) ?? line.match(/^(#{1,6})\s*$/);
   if (heading) {
     const marker = `${heading[1]}${heading[2] ?? ""}`;
     const title = heading[3] ?? "";
+    const level = heading[1].length;
     const titleClass =
-      heading[1].length === 1
-        ? "font-bold text-zinc-900 dark:text-zinc-50"
-        : "font-bold";
+      level === 1
+        ? "text-xl font-bold text-zinc-900 dark:text-zinc-50"
+        : level === 2
+          ? "text-lg font-bold text-zinc-900 dark:text-zinc-50"
+          : level === 3
+            ? "text-[15px] font-semibold text-zinc-900 dark:text-zinc-50"
+            : "font-bold text-zinc-900 dark:text-zinc-50";
     return (
       <>
-        <Dim>{marker}</Dim>
-        <span className={titleClass}>{renderInline(title, `${keyPrefix}-h`)}</span>
+        <Dim active={active}>{marker}</Dim>
+        <span className={titleClass}>{renderInline(title, `${keyPrefix}-h`, active)}</span>
       </>
     );
   }
@@ -188,9 +212,9 @@ function renderLineContent(line: string, keyPrefix: string): ReactNode {
   if (quote && line.trimStart().startsWith(">")) {
     return (
       <>
-        <Dim>{quote[1]}</Dim>
+        <Dim active={active}>{quote[1]}</Dim>
         <span className="text-zinc-600 italic dark:text-zinc-300">
-          {renderInline(quote[2], `${keyPrefix}-q`)}
+          {renderInline(quote[2], `${keyPrefix}-q`, active)}
         </span>
       </>
     );
@@ -201,9 +225,9 @@ function renderLineContent(line: string, keyPrefix: string): ReactNode {
   if (task) {
     return (
       <>
-        <Dim>{task[1]}</Dim>
-        <Dim>{task[2]}</Dim>
-        {renderInline(task[3], `${keyPrefix}-t`)}
+        <Dim active={active}>{task[1]}</Dim>
+        <Dim active={active}>{task[2]}</Dim>
+        {renderInline(task[3], `${keyPrefix}-t`, active)}
       </>
     );
   }
@@ -213,13 +237,13 @@ function renderLineContent(line: string, keyPrefix: string): ReactNode {
   if (list) {
     return (
       <>
-        <Dim>{list[1]}</Dim>
-        {renderInline(list[2], `${keyPrefix}-l`)}
+        <Dim active={active}>{list[1]}</Dim>
+        {renderInline(list[2], `${keyPrefix}-l`, active)}
       </>
     );
   }
 
-  return renderInline(line, keyPrefix);
+  return renderInline(line, keyPrefix, active);
 }
 
 /** Per-line fenced-code flags: delimiter lines toggle the fence state. */
@@ -241,16 +265,28 @@ export function LiveMarkdownEditor({
   placeholder = "",
   ariaLabel,
   className = "",
+  autoFocus = false,
 }: {
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
   ariaLabel?: string;
   className?: string;
+  /** Focus the textarea on mount (used right after creating a note). */
+  autoFocus?: boolean;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
   const pendingCaretRef = useRef<number | null>(null);
+  // Line containing the caret: markdown markers show (dimmed) only here.
+  const [caretLine, setCaretLine] = useState(0);
+
+  const updateCaretLine = (ta: HTMLTextAreaElement | null) => {
+    if (!ta) return;
+    const pos = ta.selectionStart ?? 0;
+    const line = ta.value.slice(0, pos).split("\n").length - 1;
+    setCaretLine((prev) => (prev === line ? prev : line));
+  };
 
   const syncScroll = () => {
     const ta = textareaRef.current;
@@ -269,6 +305,7 @@ export function LiveMarkdownEditor({
         const pos = pendingCaretRef.current;
         pendingCaretRef.current = null;
         ta.setSelectionRange(pos, pos);
+        updateCaretLine(ta);
       }
     }
     syncScroll();
@@ -288,14 +325,27 @@ export function LiveMarkdownEditor({
   // with the soft-wrapped textarea. Fenced-code state is tracked per line.
   const lines = value.split("\n");
   const fenceFlags = getFenceFlags(lines);
+  // Frontmatter block (leading --- … ---): rendered dimmed in the editor
+  // (the `---` delimiters follow the active-line marker rule above); the
+  // primary Properties view lives outside the editor in Workspace.
+  let fmCloseIndex = -1;
+  if (lines[0]?.trimEnd() === "---") {
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].trimEnd() === "---" || lines[i].trimEnd() === "...") {
+        fmCloseIndex = i;
+        break;
+      }
+    }
+  }
   const renderedLines = lines.map((line, index) => {
     const keyPrefix = `line-${index}`;
+    const active = index === caretLine;
     const { inFence, isDelimiter } = fenceFlags[index];
 
     if (isDelimiter) {
       return (
         <div key={index} className={`${LINE_CLASSES} ${CODE_BG_CLASS}`}>
-          <span className={MARKER_CLASS}>{line}</span>
+          <span className={markerClass(active)}>{line}</span>
         </div>
       );
     }
@@ -308,9 +358,14 @@ export function LiveMarkdownEditor({
       );
     }
 
+    const content = renderLineContent(line, keyPrefix, active);
     return (
       <div key={index} className={LINE_CLASSES}>
-        {renderLineContent(line, keyPrefix)}
+        {fmCloseIndex >= 0 && index <= fmCloseIndex ? (
+          <span className="text-zinc-500 dark:text-zinc-400">{content}</span>
+        ) : (
+          content
+        )}
       </div>
     );
   });
@@ -333,8 +388,16 @@ export function LiveMarkdownEditor({
       <textarea
         ref={textareaRef}
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        autoFocus={autoFocus}
+        onChange={(e) => {
+          updateCaretLine(e.currentTarget);
+          onChange(e.target.value);
+        }}
         onKeyDown={handleKeyDown}
+        onKeyUp={(e) => updateCaretLine(e.currentTarget)}
+        onClick={(e) => updateCaretLine(e.currentTarget)}
+        onSelect={(e) => updateCaretLine(e.currentTarget)}
+        onFocus={(e) => updateCaretLine(e.currentTarget)}
         onScroll={syncScroll}
         placeholder={placeholder}
         aria-label={ariaLabel}

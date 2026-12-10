@@ -42,9 +42,11 @@ export function Header() {
   }, []);
 
   // Inside a subject workspace the ribbon replaces the global header:
-  // the workspace is edge-to-edge Obsidian-like. Header stays on
-  // /, /login, /settings, /quiz, patterns, etc.
-  if (pathname?.startsWith("/subjects/")) return null;
+  // the workspace is edge-to-edge Obsidian-like. The root route ("/")
+  // is the full-screen workspace manager, so the header is hidden there
+  // as well; it stays on /login, /settings, /quiz, patterns, etc. The
+  // "Subjects" link below points to "/" (the workspace manager).
+  if (pathname === "/" || pathname?.startsWith("/subjects/")) return null;
 
   const handleSignOut = async () => {
     if (!isSupabaseConfigured) return;

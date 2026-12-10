@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useLocale } from "./LocaleProvider";
@@ -20,11 +20,15 @@ import {
   type FrontmatterMeta,
 } from "@/lib/md/frontmatter";
 
-const KIND_KEYS: Record<SourceKind, "sourceNote" | "sourcePdf" | "sourceImage" | "sourceExam"> = {
+const KIND_KEYS: Record<
+  SourceKind,
+  "sourceNote" | "sourcePdf" | "sourceImage" | "sourceExam" | "sourceMedia"
+> = {
   note: "sourceNote",
   pdf: "sourcePdf",
   image: "sourceImage",
   exam: "sourceExam",
+  media: "sourceMedia",
 };
 
 type QuizTypeKey = "mcq" | "vf" | "fill";
@@ -44,12 +48,54 @@ const SOURCE_FILE_ERROR_NOTE: Record<Locale, string> = {
   es: "El texto extraído (si hay) sigue disponible para generar quizzes.",
 };
 
+/** Save-failure line (shown next to the Save button; the draft stays dirty
+ *  so the user can retry — no dictionary key exists for it yet). */
+const SAVE_ERROR_NOTE: Record<Locale, string> = {
+  en: "Could not save. Your changes are still here.",
+  es: "No se pudo guardar. Tus cambios siguen aquí.",
+};
+
+/** Unsaved-changes confirm popover labels (local; no dictionary keys yet). */
+const UNSAVED_CHANGES_NOTE: Record<Locale, string> = {
+  en: "Unsaved changes",
+  es: "Cambios sin guardar",
+};
+const DISCARD_NOTE: Record<Locale, string> = {
+  en: "Discard",
+  es: "Descartar",
+};
+const KEEP_EDITING_NOTE: Record<Locale, string> = {
+  en: "Keep editing",
+  es: "Seguir editando",
+};
+
+/** Drop/paste-to-embed status lines next to the Save button (local maps;
+ *  no dictionary keys yet). Errors never touch the draft. */
+const EMBED_UPLOADING_NOTE: Record<Locale, string> = {
+  en: "Uploading image…",
+  es: "Subiendo imagen…",
+};
+const EMBED_INSERTED_NOTE: Record<Locale, string> = {
+  en: "Image inserted",
+  es: "Imagen insertada",
+};
+const EMBED_ERROR_NOTE: Record<Locale, string> = {
+  en: "Could not insert the image. Your note was not changed.",
+  es: "No se pudo insertar la imagen. Tu nota no cambió.",
+};
+
+/** Navigation blocked by a dirty draft until the user confirms discard. */
+type PendingNav =
+  | { kind: "open"; id: string }
+  | { kind: "closeTab"; id: string }
+  | { kind: "navigate"; href: string };
+
 /** Explorer source-row context menu / delete-confirm popover (fixed-position). */
 type CtxMenuState = { sourceId: string; x: number; y: number };
 type ConfirmDeleteState = { sourceId: string; title: string; x: number; y: number };
 
 const CTX_MENU_W = 176;
-const CTX_MENU_H = 84;
+const CTX_MENU_H = 118;
 const CONFIRM_W = 264;
 const CONFIRM_H = 188;
 
@@ -98,6 +144,39 @@ function sourceMatchesFilter(
   return true;
 }
 
+/** Exam grouping key: a fuente belongs to the exam named by its
+ *  `examen/<slug>` tag (set explicitly at upload time — an uploaded image
+ *  is only an exam attempt when the user says so in the Exams section,
+ *  never by detection). No separate DB entity: the tag is the group. */
+const EXAM_TAG_PREFIX = "examen/";
+
+type ExplorerTab = "topics" | "notes" | "pdfs" | "media" | "exams";
+
+function slugifyExamName(name: string): string {
+  return name
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .trim()
+    .replace(/[\s_]+/g, "-")
+    .replace(/[^a-z0-9-]/g, "")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function examSlugFromTags(tags: readonly string[] | undefined): string | null {
+  const tag = (tags ?? []).find((t) => t.toLowerCase().startsWith(EXAM_TAG_PREFIX));
+  if (!tag) return null;
+  const slug = tag.slice(EXAM_TAG_PREFIX.length).trim().toLowerCase();
+  return slug || null;
+}
+
+/** `final-2024` -> `Final 2024` (hyphens to spaces, first letter only). */
+function prettifyExamSlug(slug: string): string {
+  const spaced = slug.replace(/-/g, " ").trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : spaced;
+}
+
 function titleFromFilename(filename: string): string {
   const stem = filename.replace(/\.[^.]*$/, "").replace(/[_-]+/g, " ").trim();
   return stem || filename;
@@ -105,12 +184,40 @@ function titleFromFilename(filename: string): string {
 
 const UPLOAD_ACCEPT = ".pdf,.png,.jpg,.jpeg,.webp";
 const UPLOAD_MIMES = ["application/pdf", "image/png", "image/jpeg", "image/webp"];
+const MEDIA_UPLOAD_ACCEPT = "image/*,video/mp4,video/webm,.gif";
 
-function isAllowedUpload(file: File): boolean {
+/** Allowed file check per upload preset: exams/PDFs keep pdf+image; media
+ *  takes images plus video (mp4/webm) and gif. Kind is decided server-side
+ *  (auto for pdfs/media; forced examen only in the Exams preset). */
+function isAllowedUpload(file: File, preset?: string): boolean {
+  if (preset === "media") {
+    return (
+      file.type.startsWith("image/") ||
+      file.type === "video/mp4" ||
+      file.type === "video/webm" ||
+      /\.(gif|mp4|webm|png|jpe?g|webp)$/i.test(file.name)
+    );
+  }
   return (
     UPLOAD_MIMES.includes(file.type) ||
     /\.(pdf|png|jpe?g|webp)$/i.test(file.name)
   );
+}
+
+const EMBED_IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp"];
+
+/** First dropped/pasted file that is an embeddable image (png/jpeg/webp). */
+function firstEmbedImageFile(files: FileList | null | undefined): File | null {
+  if (!files) return null;
+  for (const file of Array.from(files)) {
+    if (
+      EMBED_IMAGE_MIMES.includes(file.type) ||
+      /\.(png|jpe?g|webp)$/i.test(file.name)
+    ) {
+      return file;
+    }
+  }
+  return null;
 }
 
 /**
@@ -141,6 +248,12 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   const [draft, setDraft] = useState<string | null>(null);
   const draftSourceIdRef = useRef<string | null>(null);
   const [savedMsg, setSavedMsg] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const savingDraftRef = useRef(false);
+  const [saveError, setSaveError] = useState(false);
+  const [pendingNav, setPendingNav] = useState<PendingNav | null>(null);
+  const [embedStatus, setEmbedStatus] = useState<"idle" | "uploading" | "inserted" | "error">("idle");
+  const embedInFlightRef = useRef(false);
   const [generatorOpen, setGeneratorOpen] = useState(false);
   const [selectedSources, setSelectedSources] = useState<Set<string>>(new Set());
   const [quizTypes, setQuizTypes] = useState<Record<QuizTypeKey, boolean>>({ mcq: true, vf: true, fill: true });
@@ -164,6 +277,31 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   // Explorer search + tag filter (Obsidian-style), create-note/topic rows.
   const [searchQuery, setSearchQuery] = useState("");
   const [activeTag, setActiveTag] = useState<string | null>(null);
+  // Explorer segmented tabs over the tema tree: by topic (default) or by
+  // kind. Search/tag filter keep working inside every tab.
+  const [explorerTab, setExplorerTab] = useState<ExplorerTab>("topics");
+  // Workspace-wide file drop (authenticated only): overlay shown via a
+  // dragenter/dragover counter (no flicker). A drop never uploads by
+  // itself — it opens the matching upload section prefilled with the
+  // file so the user confirms the config (examen + tema + tags) first.
+  // Drops on the note editor are left to the editor's own embed handling.
+  const [dropOverlayOpen, setDropOverlayOpen] = useState(false);
+  const dragCounterRef = useRef(0);
+  const [droppedUpload, setDroppedUpload] = useState<{
+    file: File;
+    preset: UploadPreset;
+    nonce: number;
+  } | null>(null);
+  // Exam entity vs attempt hierarchy: an exam is its own entry (created
+  // with just a name, no file); attempts are files uploaded into it.
+  // Locally-created exams live here until an attempt carries their slug.
+  const [localExamSlugs, setLocalExamSlugs] = useState<string[]>([]);
+  const [newExamOpen, setNewExamOpen] = useState(false);
+  const [newExamName, setNewExamName] = useState("");
+  // "Upload attempt" from an exam row: opens the Exams config with that
+  // exam preselected AND locked (not a free choice in that flow).
+  const [forcedExam, setForcedExam] = useState<{ slug: string; nonce: number } | null>(null);
+  const forcedNonceRef = useRef(0);
   const [noteDraftTopicId, setNoteDraftTopicId] = useState<string | null>(null);
   const [noteTitle, setNoteTitle] = useState("");
   const [creatingNote, setCreatingNote] = useState(false);
@@ -279,6 +417,18 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     [subject],
   );
   const selected = allSources.find((s) => s.id === (selectedId ?? firstSource?.id));
+  // Dirty = the live draft differs from the persisted body. A failed save
+  // rolls the store body back, so this stays true until a save succeeds.
+  const isDirty =
+    Boolean(selected) && draft !== null && draft !== (selected?.body ?? "");
+  // Render-adjust (same pattern as the ctx-menu reset below): if the draft
+  // becomes clean again (manual revert to the saved body), any pending
+  // unsaved-changes prompt is obsolete.
+  const [prevIsDirtyForNav, setPrevIsDirtyForNav] = useState(isDirty);
+  if (isDirty !== prevIsDirtyForNav) {
+    setPrevIsDirtyForNav(isDirty);
+    if (!isDirty && pendingNav) setPendingNav(null);
+  }
   const selectedFile = selected ? sourceFileById[selected.id] : undefined;
   // Real uploaded fuentes have UUID ids; local demo sources (e.g. "fn-pdf")
   // never hit the endpoint and keep the placeholder viewer below.
@@ -376,6 +526,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
       setShowWorkspaces(false);
       setActiveTag(null);
       setSearchQuery("");
+      setExplorerTab("topics");
       try {
         window.localStorage.setItem(LAST_SUBJECT_KEY, subject.id);
       } catch {
@@ -393,6 +544,18 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
       setDraft(selected.body ?? "");
     }
   }, [selected]);
+
+  // Warn on tab/window close or reload while the draft is unsaved. (SPA
+  // navigation through <Link>s is covered by the click capture on <main>.)
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [isDirty]);
 
   // Meta panel fields re-init per selected source (same ref guard as the
   // draft, so saving meta/topic moves don't clobber in-progress typing).
@@ -471,14 +634,32 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
       const union = unionTags(fmTags, inline, stored);
       const key = union.join(",");
       if (tagSyncRef.current.sourceId === selected.id && tagSyncRef.current.sentKey === key) return;
-      tagSyncRef.current = { sourceId: selected.id, sentKey: key };
       // Keep the .md canonical too: rewrite the frontmatter tags list
       // with the inline tags (Obsidian treats fm + inline as one set).
       const fmUnion = unionTags(fmTags, inline);
       if (fmUnion.join(",") !== fmTags.join(",")) {
         setDraft(serializeFrontmatter({ ...parsed.meta, tags: fmUnion }, parsed.body));
       }
-      void updateSourceMeta(subject.id, selected.id, { tags: union });
+      // Only mark the key as sent once the store confirms persistence; on
+      // failure clear it so the next debounce retries the same union.
+      const syncSourceId = selected.id;
+      const syncSubjectId = subject.id;
+      void (async () => {
+        let ok = false;
+        try {
+          ok = await updateSourceMeta(syncSubjectId, syncSourceId, { tags: union });
+        } catch {
+          ok = false;
+        }
+        if (ok) {
+          tagSyncRef.current = { sourceId: syncSourceId, sentKey: key };
+        } else if (
+          tagSyncRef.current.sourceId === syncSourceId ||
+          tagSyncRef.current.sourceId === null
+        ) {
+          tagSyncRef.current = { sourceId: syncSourceId, sentKey: "" };
+        }
+      })();
     }, 800);
     return () => window.clearTimeout(timer);
     // draft drives timing; selected.tags re-read via closure on each run.
@@ -511,6 +692,86 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [subject, selected]);
 
+  // Workspace-wide drop (authenticated only): counter pattern so the
+  // overlay does not flicker over child elements. Drops over the note
+  // editor (`[data-note-editor]` marker or any TEXTAREA) are NOT hijacked
+  // — the editor embeds those itself. A routed drop only prefills the
+  // matching upload section; uploading still needs the user's confirm.
+  useEffect(() => {
+    if (!isAuthed) return;
+    const hasFiles = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types ?? []).includes("Files");
+    const isEditorTarget = (target: EventTarget | null): boolean => {
+      const el = target as HTMLElement | null;
+      return Boolean(
+        el?.closest?.("[data-note-editor]") || el?.tagName === "TEXTAREA",
+      );
+    };
+    const resetDrag = () => {
+      dragCounterRef.current = 0;
+      setDropOverlayOpen(false);
+    };
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasFiles(e) || isEditorTarget(e.target)) return;
+      dragCounterRef.current += 1;
+      setDropOverlayOpen(true);
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e) || isEditorTarget(e.target)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      dragCounterRef.current -= 1;
+      if (dragCounterRef.current <= 0) resetDrag();
+    };
+    const onDrop = (e: DragEvent) => {
+      const editorTarget = isEditorTarget(e.target);
+      const file = e.dataTransfer?.files?.[0];
+      resetDrag();
+      if (editorTarget || !file) return;
+      e.preventDefault();
+      const targetEl = e.target as HTMLElement | null;
+      const sectionPreset = targetEl
+        ?.closest?.("[data-upload-section]")
+        ?.getAttribute("data-upload-section");
+      let preset: UploadPreset;
+      if (sectionPreset === "exam" || sectionPreset === "pdfs" || sectionPreset === "media") {
+        preset = sectionPreset;
+      } else if (explorerTab === "exams") {
+        preset = "exam";
+      } else if (explorerTab === "media") {
+        preset = "media";
+      } else if (explorerTab === "pdfs") {
+        preset = "pdfs";
+      } else if (
+        /\.(mp4|webm|gif)$/i.test(file.name) ||
+        file.type.startsWith("video/")
+      ) {
+        preset = "media";
+      } else {
+        // Default is never "exam": an attempt is an exam only in Exams
+        // context, where the user must also name the exam.
+        preset = "pdfs";
+      }
+      if (!isAllowedUpload(file, preset)) return;
+      setDroppedUpload({ file, preset, nonce: Date.now() });
+      if (preset === "exam") setExplorerTab("exams");
+    };
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+      resetDrag();
+    };
+  }, [isAuthed, explorerTab]);
+
   if (!subject) return <p className="p-8 text-sm">…</p>;
 
   const kindLabel = (kind: SourceKind) => t[KIND_KEYS[kind]];
@@ -520,9 +781,75 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   const validTabIds = openTabIds.filter((id) => sourceById.has(id));
   const displayedTabIds = validTabIds.length > 0 ? validTabIds : selected ? [selected.id] : [];
 
-  const openSource = (id: string) => {
+  const ctxMenuSource = ctxMenu ? sourceById.get(ctxMenu.sourceId) : undefined;
+
+  // Existing exam groups (slugs from `examen/<slug>` tags) for the Exams
+  // upload config select. Derived from stored tags only.
+  const examGroupSlugs = [
+    ...new Set([
+      ...allSources.flatMap((s) => {
+        const slug = examSlugFromTags(s.tags);
+        return slug ? [slug] : [];
+      }),
+      ...localExamSlugs,
+    ]),
+  ].sort();
+
+  // Explorer kind filter for the by-type tabs (topics shows everything;
+  // exams renders its own grouped view instead of the tema tree).
+  // Membership: Notas=note; PDFs=pdf only; Media=media+image (photos live
+  // there); Exams=exam kinds (exam precedence: an `examen/<slug>` attempt
+  // uploaded as image/PDF is kind=exam, so it never leaks into Media/PDFs).
+  const matchesExplorerTab = (s: Source): boolean =>
+    explorerTab === "topics" ||
+    explorerTab === "exams" ||
+    (explorerTab === "notes" && s.kind === "note") ||
+    (explorerTab === "pdfs" && s.kind === "pdf") ||
+    (explorerTab === "media" && (s.kind === "media" || s.kind === "image"));
+
+  // Exams tab groups: by `examen/<slug>` tag, unassigned attempts last.
+  // Attempts keep store order (chronological-ish; Source carries no date).
+  const visibleExamSources = allSources.filter(
+    (s) => s.kind === "exam" && sourceMatchesFilter(s, activeTag, searchQuery),
+  );
+  const examGroups: { slug: string | null; sources: typeof visibleExamSources }[] = (() => {
+    const bySlug = new Map<string | null, typeof visibleExamSources>();
+    for (const s of visibleExamSources) {
+      const slug = examSlugFromTags(s.tags);
+      const list = bySlug.get(slug) ?? [];
+      list.push(s);
+      bySlug.set(slug, list);
+    }
+    const named = [...bySlug.entries()]
+      .filter(([slug]) => slug !== null)
+      .sort(([a], [b]) => (a as string).localeCompare(b as string))
+      .map(([slug, sources]) => ({ slug, sources }));
+    // Exams created by name with no attempt yet still list as entities
+    // (hidden while a search/tag filter is active).
+    const localSlugs = activeTag || searchQuery.trim() ? [] : localExamSlugs;
+    for (const slug of localSlugs) {
+      if (!named.some((g) => g.slug === slug)) named.push({ slug, sources: [] });
+    }
+    named.sort((a, b) => (a.slug as string).localeCompare(b.slug as string));
+    const unassigned = bySlug.get(null);
+    if (unassigned) named.push({ slug: null, sources: unassigned });
+    return named;
+  })();
+
+  const doOpenSource = (id: string) => {
     setSelectedId(id);
     setOpenTabIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+  };
+
+  // Central guard: every navigation into another source goes through here
+  // (explorer rows, context-menu Open, tabs, backlinks, failed-file banner,
+  // upload completion, create-note), so a dirty draft prompts once, here.
+  const openSource = (id: string) => {
+    if (id !== selected?.id && isDirty) {
+      setPendingNav({ kind: "open", id });
+      return;
+    }
+    doOpenSource(id);
   };
 
   // Retry ingestion for one failed source. On success the store is refreshed
@@ -566,7 +893,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     }
   };
 
-  const closeTab = (id: string) => {
+  const doCloseTab = (id: string) => {
     const remaining = displayedTabIds.filter((tabId) => tabId !== id);
     setOpenTabIds(remaining);
     if (selected?.id === id) {
@@ -574,6 +901,16 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
       const next = remaining[index] ?? remaining[index - 1] ?? remaining[0];
       if (next) setSelectedId(next);
     }
+  };
+
+  // Closing the selected (dirty) tab would switch selection and lose the
+  // draft — prompt first. Closing a background tab never touches the draft.
+  const closeTab = (id: string) => {
+    if (isDirty && selected?.id === id && displayedTabIds.length > 1) {
+      setPendingNav({ kind: "closeTab", id });
+      return;
+    }
+    doCloseTab(id);
   };
 
   // --- Explorer row context menu (right-click + "···" button) ---
@@ -598,6 +935,37 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     setConfirmDelete(null);
     setDeleteError(null);
     if (focusRow && id) sourceRowRefs.current.get(id)?.focus({ preventScroll: true });
+  };
+
+  // Reclassify escape hatch: drop the `examen/<slug>` tag so the attempt
+  // leaves its exam group. PATCH only supports tema/tags (no tipo change),
+  // so the fuente stays kind=exam in the DB ("Sin examen asignado").
+  const handleNotAnExamAttempt = (sourceId: string) => {
+    const src = sourceById.get(sourceId);
+    if (!src || src.kind !== "exam") return;
+    const tags = (src.tags ?? []).filter(
+      (tag) => !tag.toLowerCase().startsWith(EXAM_TAG_PREFIX),
+    );
+    closeCtxMenu(false);
+    void updateSourceMeta(subject.id, src.id, { tags });
+  };
+
+  // "New exam" is its own action (name only, no file): it establishes the
+  // exam entry locally and immediately opens the attempt-upload config
+  // with that exam preselected and locked.
+  const handleCreateExam = () => {
+    const slug = slugifyExamName(newExamName);
+    if (!slug) return;
+    setLocalExamSlugs((prev) => (prev.includes(slug) ? prev : [...prev, slug]));
+    setNewExamOpen(false);
+    setNewExamName("");
+    forcedNonceRef.current += 1;
+    setForcedExam({ slug, nonce: forcedNonceRef.current });
+  };
+
+  const openUploadAttemptForExam = (slug: string) => {
+    forcedNonceRef.current += 1;
+    setForcedExam({ slug, nonce: forcedNonceRef.current });
   };
 
   const openDeleteConfirm = () => {
@@ -685,8 +1053,8 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     });
   };
 
-  const saveDraft = () => {
-    if (!selected) return;
+  const saveDraft = async () => {
+    if (!selected || savingDraftRef.current) return;
     let md = draft ?? selected.body ?? "";
     // Inline #tags missing from the frontmatter are folded into it, so
     // the saved .md itself stays canonical (not just the DB tags).
@@ -699,22 +1067,48 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
         setDraft(md);
       }
     }
-    updateSourceBody(subject.id, selected.id, md, subjects);
-    // Saving also syncs tags: inline #tags typed in the body join the
-    // stored set (additive — removing a #tag never un-stores it).
-    if (selected.kind === "note") {
-      const parsed = parseFrontmatter(md);
-      const union = unionTags(
-        normalizeTagList(parsed.meta.tags),
-        extractInlineTags(parsed.body),
-        selected.tags,
-      );
-      if (union.join(",") !== normalizeTagList(selected.tags).join(",")) {
-        void updateSourceMeta(subject.id, selected.id, { tags: union });
+    savingDraftRef.current = true;
+    setSavingDraft(true);
+    setSaveError(false);
+    setSavedMsg(false);
+    try {
+      // Awaited: `true` only when the body persist succeeded (the store
+      // rolls back + returns false otherwise; reindex stays inside the
+      // store's remote path, fire-and-forget as before).
+      const ok = await updateSourceBody(subject.id, selected.id, md, subjects);
+      if (!ok) {
+        // Keep the draft exactly as typed (still dirty vs. the rolled-back
+        // body) so the user can retry — never fake a save.
+        setSaveError(true);
+        return;
       }
+      // Saving also syncs tags: inline #tags typed in the body join the
+      // stored set (additive — removing a #tag never un-stores it).
+      if (selected.kind === "note") {
+        const parsed = parseFrontmatter(md);
+        const union = unionTags(
+          normalizeTagList(parsed.meta.tags),
+          extractInlineTags(parsed.body),
+          selected.tags,
+        );
+        if (union.join(",") !== normalizeTagList(selected.tags).join(",")) {
+          try {
+            await updateSourceMeta(subject.id, selected.id, { tags: union });
+          } catch {
+            // Body is saved; tag sync is best-effort here (the debounced
+            // sync retries on the next typing pause).
+          }
+        }
+      }
+      setPendingNav(null);
+      setSavedMsg(true);
+      window.setTimeout(() => setSavedMsg(false), 2500);
+    } catch {
+      setSaveError(true);
+    } finally {
+      savingDraftRef.current = false;
+      setSavingDraft(false);
     }
-    setSavedMsg(true);
-    window.setTimeout(() => setSavedMsg(false), 2500);
   };
 
   const toggleTagFilter = (tag: string) => {
@@ -933,6 +1327,10 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
         setGenError("empty");
         return;
       }
+      if (isDirty) {
+        setPendingNav({ kind: "navigate", href: `/quiz/${data.quizId}` });
+        return;
+      }
       router.push(`/quiz/${data.quizId}`);
     } catch {
       setGenError("generic");
@@ -953,8 +1351,134 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     (tag) => !propEditableTags.includes(tag),
   );
 
+  // Discard the draft (reset to the persisted body) and run the navigation
+  // that was blocked by the unsaved-changes prompt.
+  const discardPendingNav = () => {
+    if (!pendingNav) return;
+    const nav = pendingNav;
+    setPendingNav(null);
+    setDraft(selected?.body ?? "");
+    if (selected) draftSourceIdRef.current = selected.id;
+    if (nav.kind === "open") doOpenSource(nav.id);
+    else if (nav.kind === "closeTab") doCloseTab(nav.id);
+    else router.push(nav.href);
+  };
+
+  const keepEditingPendingNav = () => setPendingNav(null);
+
+  // Drop/paste-to-embed (wrapper-level only; LiveMarkdownEditor is not
+  // edited). POSTs the first image file to /api/ingest/embed and splices
+  // the returned markdown into the draft at the editor textarea caret.
+  // The textarea is queried from the wrapper container (no ref into
+  // LiveMarkdownEditor is available here).
+  const insertEmbedImage = async (file: File, container: HTMLElement) => {
+    if (!selected || embedInFlightRef.current) return;
+    const sourceIdAtStart = selected.id;
+    const subjectIdAtStart = subject.id;
+    embedInFlightRef.current = true;
+    setEmbedStatus("uploading");
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("materiaId", subjectIdAtStart);
+      const res = await fetch("/api/ingest/embed", { method: "POST", body: form });
+      let data: { ok?: boolean; path?: string; markdown?: string; error?: string } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        // non-JSON body: the res.ok/data.ok gate below still blocks insert
+      }
+      const markdown =
+        res.ok && data.ok
+          ? (data.markdown ??
+            (data.path ? `![${titleFromFilename(file.name)}](${data.path})` : undefined))
+          : undefined;
+      if (!markdown) throw new Error(data.error ?? "embed failed");
+      // The note (or its editor) changed while uploading: never splice
+      // the markdown into a different note's draft.
+      if (!container.isConnected || draftSourceIdRef.current !== sourceIdAtStart) {
+        setEmbedStatus("idle");
+        return;
+      }
+      const ta = container.querySelector<HTMLTextAreaElement>("textarea");
+      const base = ta?.value ?? (draft ?? selected.body ?? "");
+      let next: string;
+      let caretAfter: number;
+      if (ta && typeof ta.selectionStart === "number") {
+        const start = Math.min(Math.max(ta.selectionStart, 0), base.length);
+        const end = Math.min(Math.max(ta.selectionEnd ?? start, start), base.length);
+        next = `${base.slice(0, start)}${markdown}${base.slice(end)}`;
+        caretAfter = start + markdown.length;
+      } else {
+        next =
+          base === "" || base.endsWith("\n") ? `${base}${markdown}` : `${base}\n${markdown}`;
+        caretAfter = next.length;
+      }
+      setDraft(next);
+      setSaveError(false);
+      setSavedMsg(false);
+      setEmbedStatus("inserted");
+      window.setTimeout(() => {
+        setEmbedStatus((prev) => (prev === "inserted" ? "idle" : prev));
+      }, 2500);
+      requestAnimationFrame(() => {
+        const ta2 = container.querySelector<HTMLTextAreaElement>("textarea");
+        if (!ta2) return;
+        ta2.focus({ preventScroll: true });
+        ta2.setSelectionRange(caretAfter, caretAfter);
+      });
+    } catch {
+      setEmbedStatus("error");
+    } finally {
+      embedInFlightRef.current = false;
+    }
+  };
+
+  const handleEditorDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    const file = firstEmbedImageFile(e.dataTransfer.files);
+    if (!file) return;
+    // Image drop onto the note: never let the browser open/navigate to the
+    // file, and keep the workspace overlay from also claiming it.
+    e.preventDefault();
+    e.stopPropagation();
+    void insertEmbedImage(file, e.currentTarget);
+  };
+
+  const handleEditorPaste = (e: ReactClipboardEvent<HTMLDivElement>) => {
+    const file = firstEmbedImageFile(e.clipboardData.files);
+    if (!file) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void insertEmbedImage(file, e.currentTarget);
+  };
+
+  const handleEditorDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
+    // Required for the drop event to fire on the editor at all; the drop
+    // handler itself decides image (embed) vs. pass-through.
+    if (Array.from(e.dataTransfer.types).includes("Files")) e.preventDefault();
+  };
+
+  // Central SPA-navigation guard for <Link>s (subject switcher, manage
+  // workspaces, settings, patterns…): those bypass openSource entirely.
+  // While dirty, swallow the click and prompt instead; external/hash
+  // links are left alone.
+  const handleMainClickCapture = (e: ReactMouseEvent<HTMLElement>) => {
+    if (!isDirty) return;
+    const anchor = (e.target as HTMLElement | null)?.closest?.("a[href]");
+    if (!anchor) return;
+    const href = anchor.getAttribute("href");
+    if (!href || href.startsWith("#")) return;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith("/")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!pendingNav) setPendingNav({ kind: "navigate", href });
+  };
+
   return (
-    <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col px-2 pt-2 pb-0 sm:px-3">
+    <main
+      onClickCapture={handleMainClickCapture}
+      className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col px-2 pt-2 pb-0 sm:px-3"
+    >
       <div className="flex min-h-0 flex-1 flex-col gap-2 lg:flex-row">
         {/* Ribbon: far-left slim icon rail (Obsidian-style), top row on small screens */}
         <aside className="relative flex shrink-0 flex-row items-center gap-1 rounded-sm border border-zinc-200 bg-zinc-50 p-1 dark:border-zinc-800 dark:bg-zinc-900/60 lg:flex-col lg:items-stretch">
@@ -1187,10 +1711,238 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
               </p>
             )}
 
+            {/* Segmented tabs over the tree: by tema (default) or by kind.
+                Exams is grouped by exam, not by tema (below). */}
+            <div
+              role="tablist"
+              aria-label={t.sources}
+              className="mb-1.5 flex overflow-hidden rounded-sm border border-zinc-300 dark:border-zinc-700"
+            >
+              {(
+                [
+                  ["topics", t.topics],
+                  ["notes", t.tabNotes],
+                  ["pdfs", t.tabPdfs],
+                  ["media", t.tabMedia],
+                  ["exams", t.examsSection],
+                ] as [ExplorerTab, string][]
+              ).map(([tab, label]) => (
+                <button
+                  key={tab}
+                  type="button"
+                  role="tab"
+                  aria-selected={explorerTab === tab}
+                  onClick={() => setExplorerTab(tab)}
+                  className={`min-w-0 flex-1 px-1 py-1 text-[11px] font-medium leading-4 ${
+                    explorerTab === tab
+                      ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                      : "bg-white text-zinc-600 hover:bg-zinc-100 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                  }`}
+                >
+                  <span className="block truncate">{label}</span>
+                </button>
+              ))}
+            </div>
+
+            {explorerTab === "exams" ? (
+              <div>
+                {/* Exams are entities; attempts live inside each exam.
+                    "New exam" only asks a name (no file) and then opens
+                    the attempt-upload config preselected for it. */}
+                <div className="mb-1.5 px-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setNewExamOpen((v) => !v)}
+                    aria-expanded={newExamOpen}
+                    className="w-full rounded-sm border border-zinc-300 px-2 py-1 text-left text-[12px] font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                  >
+                    + {t.newExam}
+                  </button>
+                  {newExamOpen && (
+                    <form
+                      className="mt-1 flex items-center gap-1"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleCreateExam();
+                      }}
+                    >
+                      <label className="sr-only" htmlFor="new-exam-name">{t.exam}</label>
+                      <input
+                        id="new-exam-name"
+                        autoFocus
+                        value={newExamName}
+                        onChange={(e) => setNewExamName(e.target.value)}
+                        placeholder={t.examNewPlaceholder}
+                        className="min-w-0 flex-1 rounded-sm border border-zinc-300 px-1.5 py-1 text-[13px] dark:border-zinc-700 dark:bg-zinc-900"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!slugifyExamName(newExamName)}
+                        aria-label={t.newExam}
+                        className="shrink-0 rounded-sm bg-zinc-900 px-2 py-1 text-[13px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+                      >
+                        +
+                      </button>
+                    </form>
+                  )}
+                </div>
+                {examGroups.length === 0 ? (
+                  <p className="px-1 py-1 text-[12px] text-zinc-500">{t.noSourcesYet}</p>
+                ) : (
+                  examGroups.map((group) => (
+                    <div key={group.slug ?? "__unassigned"} className="mb-2">
+                      <div className="flex items-center gap-1.5 px-1 py-0.5">
+                        <p className="min-w-0 flex-1 truncate text-[11px] font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                          {group.slug ? prettifyExamSlug(group.slug) : t.unassignedExam}
+                        </p>
+                        <span className="shrink-0 rounded-full bg-zinc-200/70 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                          {t.attemptsCount.replace("{count}", String(group.sources.length))}
+                        </span>
+                        {group.slug && (
+                          <button
+                            type="button"
+                            onClick={() => openUploadAttemptForExam(group.slug as string)}
+                            className="shrink-0 rounded-sm px-1.5 py-0.5 text-[11px] font-medium text-blue-600 hover:bg-blue-600/10 hover:underline dark:text-blue-400"
+                          >
+                            {t.uploadAttempt}
+                          </button>
+                        )}
+                      </div>
+                      <ul className="space-y-px border-l border-zinc-200 pl-2 ml-2 dark:border-zinc-800">
+                        {group.sources.map((source, attemptIndex) => {
+                        const tags = effectiveTags(source);
+                        const failed = isFailedSource(source);
+                        const failedError = failed ? failedErrorFor(source) : null;
+                        return (
+                          <li
+                            key={source.id}
+                            className="py-px"
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              openCtxMenuAt(source.id, e.clientX, e.clientY);
+                            }}
+                          >
+                            <div
+                              className={`flex w-full items-center gap-0.5 rounded-sm px-1.5 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
+                                selected?.id === source.id
+                                  ? "bg-blue-600/10 font-medium text-blue-700 dark:bg-blue-400/10 dark:text-blue-300"
+                                  : "text-zinc-700 dark:text-zinc-300"
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                ref={(el) => {
+                                  if (el) sourceRowRefs.current.set(source.id, el);
+                                  else sourceRowRefs.current.delete(source.id);
+                                }}
+                                data-source-row={source.id}
+                                onClick={() => openSource(source.id)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  openCtxMenuAt(source.id, e.clientX, e.clientY);
+                                }}
+                                title={failed ? failedError ?? t.errorStatus : source.title}
+                                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[13px] leading-5"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                    failed
+                                      ? "bg-red-500"
+                                      : source.status === "ready"
+                                        ? "bg-emerald-500"
+                                        : "bg-amber-400"
+                                  }`}
+                                />
+                                <span className="flex min-w-0 flex-1 flex-col">
+                                  <span className="flex min-w-0 items-center gap-1">
+                                    <span className="truncate" title={source.title}>
+                                      {source.title}
+                                    </span>
+                                    {failed && (
+                                      <span
+                                        aria-hidden="true"
+                                        title={t.errorStatus}
+                                        className="shrink-0 text-[11px] leading-none text-red-600 dark:text-red-400"
+                                      >
+                                        ⚠
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className="truncate text-[11px] font-normal leading-4 text-zinc-500 dark:text-zinc-400">
+                                    {t.attemptNumber.replace("{n}", String(attemptIndex + 1))} ·{" "}
+                                    {source.topicTitle} · {statusLabelFor(source)}
+                                  </span>
+                                  {failed && (
+                                    <span
+                                      title={failedError ?? undefined}
+                                      className="truncate text-[11px] font-normal leading-4 text-red-600 dark:text-red-400"
+                                    >
+                                      {failedError ?? t.errorStatus}
+                                    </span>
+                                  )}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                data-ctx-trigger={source.id}
+                                aria-haspopup="menu"
+                                aria-expanded={
+                                  ctxMenu?.sourceId === source.id ||
+                                  confirmDelete?.sourceId === source.id
+                                }
+                                aria-label={`${t.sourceActions}: ${source.title}`}
+                                title={`${t.sourceActions}: ${source.title}`}
+                                onClick={(e) => {
+                                  if (
+                                    ctxMenu?.sourceId === source.id &&
+                                    !confirmDelete
+                                  ) {
+                                    closeCtxMenu(false);
+                                  } else {
+                                    openCtxMenuFromButton(source.id, e.currentTarget);
+                                  }
+                                }}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  openCtxMenuFromButton(source.id, e.currentTarget);
+                                }}
+                                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-[13px] leading-none text-zinc-500 opacity-60 transition-opacity hover:bg-zinc-200 hover:text-zinc-900 hover:opacity-100 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                              >
+                                ···
+                              </button>
+                            </div>
+                            {tags.length > 0 && (
+                              <div className="flex flex-wrap gap-1 px-1.5 pb-0.5 pt-px">
+                                {tags.map((tag) => (
+                                  <TagChip
+                                    key={tag.toLowerCase()}
+                                    tag={tag}
+                                    active={activeTag !== null && tagMatchesFilter(tag, activeTag)}
+                                    onClick={() => toggleTagFilter(tag)}
+                                  />
+                                ))}
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                      </ul>
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : (
+              <>
             {subject.topics.map((topic) => {
-              const filtering = Boolean(activeTag || searchQuery.trim());
-              const visibleSources = topic.sources.filter((source) =>
-                sourceMatchesFilter(source, activeTag, searchQuery),
+              const filtering = Boolean(
+                activeTag || searchQuery.trim() || explorerTab !== "topics",
+              );
+              const visibleSources = topic.sources.filter(
+                (source) =>
+                  matchesExplorerTab(source) &&
+                  sourceMatchesFilter(source, activeTag, searchQuery),
               );
               const creatingHere = noteDraftTopicId === topic.id;
               if (filtering && visibleSources.length === 0 && !creatingHere) return null;
@@ -1373,6 +2125,8 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                 </div>
               );
             })}
+              </>
+            )}
 
             {/* Upload sections (collapsible, Obsidian-style) */}
             <UploadSection
@@ -1383,6 +2137,9 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
               isAuthed={isAuthed}
               t={t}
               refreshSubjects={refreshSubjects}
+              examGroupSlugs={examGroupSlugs}
+              droppedFile={droppedUpload?.preset === "exam" ? droppedUpload : null}
+              forcedExam={forcedExam}
               onUploaded={(id) => openSource(id)}
             />
             <UploadSection
@@ -1393,6 +2150,18 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
               isAuthed={isAuthed}
               t={t}
               refreshSubjects={refreshSubjects}
+              droppedFile={droppedUpload?.preset === "pdfs" ? droppedUpload : null}
+              onUploaded={(id) => openSource(id)}
+            />
+            <UploadSection
+              preset="media"
+              title={t.tabMedia}
+              subjectId={subject.id}
+              topics={subject.topics}
+              isAuthed={isAuthed}
+              t={t}
+              refreshSubjects={refreshSubjects}
+              droppedFile={droppedUpload?.preset === "media" ? droppedUpload : null}
               onUploaded={(id) => openSource(id)}
             />
           </aside>
@@ -1542,6 +2311,42 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                   ))}
                 </div>
 
+                {/* Unsaved-changes confirm (blocks navigation away from a
+                    dirty draft; mirrors the delete-confirm popover style,
+                    anchored inline under the editor header). */}
+                {pendingNav && (
+                  <div
+                    role="dialog"
+                    aria-label={UNSAVED_CHANGES_NOTE[locale]}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") keepEditingPendingNav();
+                    }}
+                    onContextMenu={(e) => e.preventDefault()}
+                    className="mb-3 max-w-sm rounded-sm border border-zinc-200 bg-white p-3 shadow-lg dark:border-zinc-800 dark:bg-zinc-900"
+                  >
+                    <p className="text-[13px] font-medium">
+                      {UNSAVED_CHANGES_NOTE[locale]}
+                    </p>
+                    <div className="mt-3 flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        autoFocus
+                        onClick={keepEditingPendingNav}
+                        className="rounded-sm border border-zinc-300 px-3 py-1.5 text-[13px] font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        {KEEP_EDITING_NOTE[locale]}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={discardPendingNav}
+                        className="rounded-sm bg-red-600 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-red-500 dark:bg-red-500 dark:hover:bg-red-400"
+                      >
+                        {DISCARD_NOTE[locale]}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {selected.kind === "note" ? (
                   <>
                     {/* Properties: frontmatter view, separated from the body.
@@ -1647,23 +2452,57 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                         </div>
                       )}
                     </div>
-                    <LiveMarkdownEditor
-                      key={selected.id}
-                      value={draft ?? selected.body ?? ""}
-                      onChange={setDraft}
-                      ariaLabel={selected.title}
-                      autoFocus={pendingEditorFocusId === selected.id}
-                      hideFrontmatter={propsOpen}
-                    />
+                    {/* `data-note-editor`: drops inside here are note embeds,
+                        not workspace uploads (the overlay must skip them). */}
+                    <div
+                      data-note-editor="true"
+                      onDrop={handleEditorDrop}
+                      onPaste={handleEditorPaste}
+                      onDragOver={handleEditorDragOver}
+                    >
+                      <LiveMarkdownEditor
+                        key={selected.id}
+                        value={draft ?? selected.body ?? ""}
+                        onChange={(value) => {
+                          setDraft(value);
+                          setSaveError(false);
+                          setSavedMsg(false);
+                        }}
+                        ariaLabel={selected.title}
+                        autoFocus={pendingEditorFocusId === selected.id}
+                        hideFrontmatter={propsOpen}
+                      />
+                    </div>
                     <div className="mt-2 flex items-center gap-3">
                       <button
                         type="button"
-                        onClick={saveDraft}
-                        className="rounded-sm bg-zinc-900 px-4 py-2 text-[13px] font-medium text-white hover:bg-zinc-700 dark:bg-zinc-100 dark:text-zinc-900"
+                        onClick={() => void saveDraft()}
+                        disabled={savingDraft}
+                        className="rounded-sm bg-zinc-900 px-4 py-2 text-[13px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
                       >
                         {t.save}
                       </button>
                       {savedMsg && <span className="text-xs text-emerald-600">{t.saved}</span>}
+                      {saveError && (
+                        <span role="alert" className="text-xs text-red-600 dark:text-red-400">
+                          {SAVE_ERROR_NOTE[locale]}
+                        </span>
+                      )}
+                      {embedStatus === "uploading" && (
+                        <span role="status" className="text-xs text-zinc-500">
+                          {EMBED_UPLOADING_NOTE[locale]}
+                        </span>
+                      )}
+                      {embedStatus === "inserted" && (
+                        <span className="text-xs text-emerald-600">
+                          {EMBED_INSERTED_NOTE[locale]}
+                        </span>
+                      )}
+                      {embedStatus === "error" && (
+                        <span role="alert" className="text-xs text-red-600 dark:text-red-400">
+                          {EMBED_ERROR_NOTE[locale]}
+                        </span>
+                      )}
                     </div>
                   </>
                 ) : selectedFile?.status === "ok" ? (
@@ -1672,6 +2511,13 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                       src={selectedFile.url}
                       title={selected.title}
                       className="h-[70vh] w-full rounded border"
+                    />
+                  ) : selected.kind === "media" &&
+                    /\.(mp4|webm)$/i.test(selectedFile.titulo) ? (
+                    <video
+                      controls
+                      src={selectedFile.url}
+                      className="max-h-[70vh] w-full rounded border"
                     />
                   ) : (
                     /* eslint-disable-next-line @next/next/no-img-element -- signed Supabase URL; next/image is not configured for it */
@@ -1948,6 +2794,17 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
         </span>
       </footer>
 
+      {/* Workspace drop overlay (pointer-events-none: the real drop lands
+          on the explorer/section underneath; editor drops are excluded
+          in the window handlers above). */}
+      {dropOverlayOpen && isAuthed && (
+        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-blue-600/10 dark:bg-blue-400/10">
+          <p className="rounded-sm border border-dashed border-blue-500 bg-white px-4 py-3 text-sm font-medium text-blue-700 shadow-lg dark:bg-zinc-900 dark:text-blue-300">
+            {t.dropToUpload}
+          </p>
+        </div>
+      )}
+
       {/* Explorer row context menu (right-click or "···" button) */}
       {ctxMenu && !confirmDelete && (
         <div
@@ -1984,6 +2841,16 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
           >
             {t.openWorkspace}
           </button>
+          {ctxMenuSource?.kind === "exam" && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => handleNotAnExamAttempt(ctxMenu.sourceId)}
+              className="block w-full rounded-sm px-2 py-1.5 text-left text-[13px] text-zinc-700 hover:bg-zinc-100 focus-visible:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:focus-visible:bg-zinc-800"
+            >
+              {t.notAnExamAttempt}
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -2069,7 +2936,7 @@ function TagChip({
   );
 }
 
-type UploadPreset = "exam" | "pdfs";
+type UploadPreset = "exam" | "pdfs" | "media";
 
 /**
  * Collapsible upload section (Obsidian-style sidebar area). Exams preset
@@ -2085,6 +2952,9 @@ function UploadSection({
   isAuthed,
   t,
   refreshSubjects,
+  examGroupSlugs = [],
+  droppedFile = null,
+  forcedExam = null,
   onUploaded,
 }: {
   preset: UploadPreset;
@@ -2094,6 +2964,13 @@ function UploadSection({
   isAuthed: boolean;
   t: Dictionary;
   refreshSubjects: () => Promise<unknown>;
+  /** Existing exam groups (slugs) — Exams preset only. */
+  examGroupSlugs?: string[];
+  /** File dropped anywhere in the workspace, routed to this section:
+   *  prefills the picker only — the user still confirms the config. */
+  droppedFile?: { file: File; nonce: number } | null;
+  /** "Upload attempt" for a specific exam: preselects and locks it. */
+  forcedExam?: { slug: string; nonce: number } | null;
   onUploaded: (sourceId: string) => void;
 }) {
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -2107,12 +2984,23 @@ function UploadSection({
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [aiBlocked, setAiBlocked] = useState(false);
+  // Exams preset only: the exam this attempt belongs to (existing group
+  // slug or a new free-text name). Required — intent is explicit, an
+  // image/PDF uploaded here is an exam attempt because the user said so.
+  const [examSlugSelect, setExamSlugSelect] = useState("");
+  const [examNewName, setExamNewName] = useState("");
+  const [examLocked, setExamLocked] = useState(false);
+  const isExamPreset = preset === "exam";
+  const examSlug = isExamPreset
+    ? slugifyExamName(examNewName.trim() ? examNewName : examSlugSelect)
+    : "";
+  const examMissing = isExamPreset && !examSlug;
 
   const pickFile = (candidate: File | undefined) => {
     if (!candidate) return;
     setError(null);
     setAiBlocked(false);
-    if (!isAllowedUpload(candidate)) {
+    if (!isAllowedUpload(candidate, preset)) {
       setError(t.uploadUnsupported);
       return;
     }
@@ -2120,8 +3008,30 @@ function UploadSection({
     setUploadTitle(titleFromFilename(candidate.name));
   };
 
+  // Render-adjust pattern (same as the vault-switch resets above): a new
+  // dropped-file nonce prefills the picker and opens the config (no
+  // auto-upload); a new forced-exam nonce preselects and locks the exam.
+  const [seenDroppedNonce, setSeenDroppedNonce] = useState<number | null>(null);
+  const [seenForcedNonce, setSeenForcedNonce] = useState<number | null>(null);
+  if (droppedFile && droppedFile.nonce !== seenDroppedNonce) {
+    setSeenDroppedNonce(droppedFile.nonce);
+    pickFile(droppedFile.file);
+    setOpen(true);
+  }
+  if (forcedExam && isExamPreset && forcedExam.nonce !== seenForcedNonce) {
+    setSeenForcedNonce(forcedExam.nonce);
+    setExamSlugSelect(forcedExam.slug);
+    setExamNewName("");
+    setExamLocked(true);
+    setOpen(true);
+  }
+
   const handleUpload = async () => {
     if (!file || uploading) return;
+    if (isExamPreset && !examSlug) {
+      setError(t.examRequired);
+      return;
+    }
     setUploading(true);
     setError(null);
     setAiBlocked(false);
@@ -2133,7 +3043,13 @@ function UploadSection({
       if (preset === "exam") form.append("kind", "examen");
       const cleanTitle = uploadTitle.trim();
       if (cleanTitle) form.append("title", cleanTitle);
-      const tags = parseTagInput(tagsInput);
+      const parsedTags = parseTagInput(tagsInput);
+      // Exams: the chosen exam becomes the grouping tag `examen/<slug>`
+      // (prepended; kind stays examen). PDFs preset sends tags as-is.
+      const tags =
+        isExamPreset && examSlug
+          ? normalizeTagList([`${EXAM_TAG_PREFIX}${examSlug}`, ...parsedTags])
+          : parsedTags;
       if (tags.length > 0) form.append("tags", tags.join(","));
 
       const res = await fetch("/api/ingest/upload", { method: "POST", body: form });
@@ -2150,6 +3066,13 @@ function UploadSection({
         setFile(null);
         setUploadTitle("");
         setTagsInput("");
+        // Keep the exam selected for the next attempt of the same exam;
+        // a just-created group becomes the select value too.
+        if (isExamPreset && examSlug) {
+          setExamSlugSelect(examSlug);
+          setExamNewName("");
+          setExamLocked(false);
+        }
         return;
       }
       if (res.status === 401) {
@@ -2170,7 +3093,10 @@ function UploadSection({
   };
 
   return (
-    <div className="mb-1 rounded-sm border border-zinc-200 dark:border-zinc-800">
+    <div
+      data-upload-section={preset}
+      className="mb-1 rounded-sm border border-zinc-200 dark:border-zinc-800"
+    >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -2191,6 +3117,43 @@ function UploadSection({
             </p>
           ) : (
             <>
+              {/* Exams only, BEFORE picking the file: which exam is this
+                  attempt for? Required — uploading an image here makes it
+                  an exam attempt only because the user says so. */}
+              {isExamPreset && (
+                <div className="space-y-2">
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] font-medium text-zinc-500">{t.exam}</span>
+                    <select
+                      value={examSlugSelect}
+                      onChange={(e) => setExamSlugSelect(e.target.value)}
+                      disabled={uploading || examLocked}
+                      className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900"
+                    >
+                      <option value="">{t.examSelectPlaceholder}</option>
+                      {examGroupSlugs.map((slug) => (
+                        <option key={slug} value={slug}>
+                          {prettifyExamSlug(slug)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] font-medium text-zinc-500">{t.examNewLabel}</span>
+                    <input
+                      value={examNewName}
+                      onChange={(e) => setExamNewName(e.target.value)}
+                      placeholder={t.examNewPlaceholder}
+                      disabled={uploading || examLocked}
+                      className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900"
+                    />
+                  </label>
+                  <p className="text-[11px] leading-4 text-zinc-500">{t.examGroupHelper}</p>
+                  {examMissing && (
+                    <p className="text-[11px] leading-4 text-zinc-500">{t.examRequired}</p>
+                  )}
+                </div>
+              )}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -2211,10 +3174,13 @@ function UploadSection({
                 <label htmlFor={inputId} className="block cursor-pointer font-medium">
                   {t.uploadDrop}
                 </label>
+                {isExamPreset && (
+                  <p className="mt-0.5 text-[11px] text-zinc-500">{t.attemptFileHint}</p>
+                )}
                 <input
                   id={inputId}
                   type="file"
-                  accept={UPLOAD_ACCEPT}
+                  accept={preset === "media" ? MEDIA_UPLOAD_ACCEPT : UPLOAD_ACCEPT}
                   className="sr-only"
                   disabled={uploading}
                   onChange={(e) => {
@@ -2266,7 +3232,7 @@ function UploadSection({
               <button
                 type="button"
                 onClick={() => void handleUpload()}
-                disabled={!file || uploading}
+                disabled={!file || uploading || examMissing}
                 className="w-full rounded-sm bg-blue-600 px-3 py-2 text-center text-[13px] font-medium text-white hover:bg-blue-500 disabled:opacity-50"
               >
                 {uploading ? t.uploading : t.uploadFile}

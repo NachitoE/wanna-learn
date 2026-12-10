@@ -168,6 +168,36 @@ function toPayload(items: EditableItem[]) {
   }));
 }
 
+/** Exam entity vs attempt hierarchy: an exam is the entity (e.g. a
+ *  midterm); attempts are the files sat for it. Internally an attempt
+ *  source belongs to an exam via its `examen/<slug>` tag — users only
+ *  see exam names and numbered attempts, never the raw tag. */
+const EXAM_TAG_PREFIX = "examen/";
+
+function slugifyExamName(name: string): string {
+  return name
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .trim()
+    .replace(/[\s_]+/g, "-")
+    .replace(/[^a-z0-9-]/g, "")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function examSlugFromTags(tags: readonly string[] | undefined): string | null {
+  const tag = (tags ?? []).find((t) => t.toLowerCase().startsWith(EXAM_TAG_PREFIX));
+  if (!tag) return null;
+  const slug = tag.slice(EXAM_TAG_PREFIX.length).trim().toLowerCase();
+  return slug || null;
+}
+
+function prettifyExamSlug(slug: string): string {
+  const spaced = slug.replace(/-/g, " ").trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : spaced;
+}
+
 async function readJson(res: Response): Promise<Record<string, unknown>> {
   try {
     const data: unknown = await res.json();
@@ -209,7 +239,7 @@ function SubjectExamsPageInner() {
   const searchParams = useSearchParams();
   const analysisIdParam = searchParams.get("analysisId");
   const router = useRouter();
-  const { subjects } = useSubjects();
+  const { subjects, refreshSubjects } = useSubjects();
 
   const subject = subjects.find((s) => s.id === subjectId) ?? null;
 
@@ -224,6 +254,53 @@ function SubjectExamsPageInner() {
         : [],
     [subject],
   );
+
+  // Local tag overrides after an assign/remove PATCH: regroup instantly
+  // from local state, then the store refresh reconciles with the DB.
+  const [tagOverrides, setTagOverrides] = useState<Record<string, string[]>>({});
+  const [assignNames, setAssignNames] = useState<Record<string, string>>({});
+  const [groupBusyId, setGroupBusyId] = useState<string | null>(null);
+  const [groupErrors, setGroupErrors] = useState<Record<string, string>>({});
+
+  const effectiveExamSources = useMemo(
+    () =>
+      examSources.map((source) =>
+        tagOverrides[source.id] ? { ...source, tags: tagOverrides[source.id] } : source,
+      ),
+    [examSources, tagOverrides],
+  );
+
+  const existingExamSlugs = useMemo(
+    () =>
+      [
+        ...new Set(
+          effectiveExamSources.flatMap((source) => {
+            const slug = examSlugFromTags(source.tags);
+            return slug ? [slug] : [];
+          }),
+        ),
+      ].sort(),
+    [effectiveExamSources],
+  );
+
+  // Exams first (entities), attempts inside each; unassigned last.
+  // Attempts keep store order = chronological numbering (Intento 1, 2…).
+  const examGroups = useMemo(() => {
+    const bySlug = new Map<string | null, typeof effectiveExamSources>();
+    for (const source of effectiveExamSources) {
+      const slug = examSlugFromTags(source.tags);
+      const list = bySlug.get(slug) ?? [];
+      list.push(source);
+      bySlug.set(slug, list);
+    }
+    const named = [...bySlug.entries()]
+      .filter(([slug]) => slug !== null)
+      .sort(([a], [b]) => (a as string).localeCompare(b as string));
+    const groups = named.map(([slug, sources]) => ({ slug, sources }));
+    const unassigned = bySlug.get(null);
+    if (unassigned) groups.push({ slug: null, sources: unassigned });
+    return groups;
+  }, [effectiveExamSources]);
 
   // useSubjects exposes no loading flag; mirror Home's auth gate so the
   // "not found" state is not flashed while the remote store is loading.
@@ -414,6 +491,54 @@ function SubjectExamsPageInner() {
     setConfirmError(null);
   };
 
+  // Assign/remove an attempt's exam via PATCH tags (tema/kind untouched).
+  // On success the local override regroups the attempt immediately and a
+  // store refresh reconciles with the DB; on failure the attempt stays
+  // put and a plain error shows on its card.
+  const patchAttemptTags = async (
+    source: { id: string; tags?: string[] },
+    nextTags: string[],
+  ) => {
+    setGroupBusyId(source.id);
+    setGroupErrors((prev) => {
+      const next = { ...prev };
+      delete next[source.id];
+      return next;
+    });
+    try {
+      const res = await fetch(`/api/sources/${source.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tags: nextTags }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setTagOverrides((prev) => ({ ...prev, [source.id]: nextTags }));
+      void refreshSubjects().catch(() => undefined);
+    } catch {
+      setGroupErrors((prev) => ({ ...prev, [source.id]: t.examAssignFailed }));
+    } finally {
+      setGroupBusyId(null);
+    }
+  };
+
+  const assignAttemptToExam = (source: { id: string; tags?: string[] }) => {
+    const slug = slugifyExamName(assignNames[source.id] ?? "");
+    if (!slug || groupBusyId) return;
+    const current = (source.tags ?? []).filter(
+      (tag) => !tag.toLowerCase().startsWith(EXAM_TAG_PREFIX),
+    );
+    setAssignNames((prev) => ({ ...prev, [source.id]: "" }));
+    void patchAttemptTags(source, [...current, `${EXAM_TAG_PREFIX}${slug}`]);
+  };
+
+  const removeAttemptFromExam = (source: { id: string; tags?: string[] }) => {
+    if (groupBusyId) return;
+    const next = (source.tags ?? []).filter(
+      (tag) => !tag.toLowerCase().startsWith(EXAM_TAG_PREFIX),
+    );
+    void patchAttemptTags(source, next);
+  };
+
   const renderApiError = (error: ExamApiError, genericKey: LabKey) => (
     <div
       role="alert"
@@ -492,43 +617,127 @@ function SubjectExamsPageInner() {
       {subject && (
         <section className="mt-8">
           <h2 className="text-lg font-semibold">
-            {t.sourceExam} · {t.sources}
+            {t.examsSection}: {t.attemptsLabel}
           </h2>
-          {examSources.length === 0 ? (
+          <datalist id="exam-name-options">
+            {existingExamSlugs.map((slug) => (
+              <option key={slug} value={slug}>
+                {prettifyExamSlug(slug)}
+              </option>
+            ))}
+          </datalist>
+          {effectiveExamSources.length === 0 ? (
             <p className="mt-4 text-sm text-zinc-500">{t.noSourcesYet}</p>
           ) : (
-            <div className="mt-4 space-y-3">
-              {examSources.map((source) => {
-                const sourceError = analyzeErrors[source.id];
-                const busy = analyzingId === source.id;
-                return (
-                  <article
-                    key={source.id}
-                    className="rounded-xl border border-zinc-200 p-4 dark:border-zinc-800"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div>
-                        <h3 className="font-semibold">{source.title}</h3>
-                        <p className="mt-1 text-xs text-zinc-500">
-                          {source.topicTitle} · {t.sourceExam} ·{" "}
-                          {source.status === "ready" ? t.ready : t.processing}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void analyze(source.id)}
-                        disabled={analyzingId !== null}
-                        className={PRIMARY_BTN}
+            examGroups.map((group) => (
+              <div key={group.slug ?? "__unassigned"} className="mt-6">
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <h3 className="text-base font-semibold">
+                    {group.slug ? prettifyExamSlug(group.slug) : t.unassignedExam}
+                  </h3>
+                  <span className="rounded-full bg-zinc-200/70 px-2 py-0.5 text-xs font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                    {t.attemptsCount.replace("{count}", String(group.sources.length))}
+                  </span>
+                </div>
+                <div className="mt-3 space-y-3">
+                  {group.sources.map((source, attemptIndex) => {
+                    const sourceError = analyzeErrors[source.id];
+                    const busy = analyzingId === source.id;
+                    const statusText =
+                      source.status === "error"
+                        ? t.errorStatus
+                        : source.status === "ready"
+                          ? t.ready
+                          : t.processing;
+                    return (
+                      <article
+                        key={source.id}
+                        className="rounded-xl border border-zinc-200 p-4 dark:border-zinc-800"
                       >
-                        {busy ? lab("analyzing") : lab("analyze")}
-                      </button>
-                    </div>
-                    {sourceError &&
-                      renderApiError(sourceError, "analyzeFailed")}
-                  </article>
-                );
-              })}
-            </div>
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div>
+                            <h4 className="font-semibold">{source.title}</h4>
+                            <p className="mt-1 text-xs text-zinc-500">
+                              {t.attemptNumber.replace(
+                                "{n}",
+                                String(attemptIndex + 1),
+                              )}{" "}
+                              · {source.topicTitle} · {t.attemptLabel} · {statusText}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void analyze(source.id)}
+                            disabled={analyzingId !== null}
+                            className={PRIMARY_BTN}
+                          >
+                            {busy ? lab("analyzing") : lab("analyze")}
+                          </button>
+                        </div>
+                        {!group.slug && (
+                          <div className="mt-3 flex flex-wrap items-center gap-2">
+                            <label
+                              className="sr-only"
+                              htmlFor={`assign-exam-${source.id}`}
+                            >
+                              {t.assignExam}: {source.title}
+                            </label>
+                            <input
+                              id={`assign-exam-${source.id}`}
+                              type="text"
+                              list="exam-name-options"
+                              value={assignNames[source.id] ?? ""}
+                              placeholder={t.examNewPlaceholder}
+                              disabled={groupBusyId === source.id}
+                              onChange={(e) =>
+                                setAssignNames((prev) => ({
+                                  ...prev,
+                                  [source.id]: e.target.value,
+                                }))
+                              }
+                              className="min-w-[10rem] flex-1 rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => assignAttemptToExam(source)}
+                              disabled={
+                                groupBusyId !== null ||
+                                !slugifyExamName(assignNames[source.id] ?? "")
+                              }
+                              className={GHOST_BTN}
+                            >
+                              {t.assignExam}
+                            </button>
+                          </div>
+                        )}
+                        {group.slug && (
+                          <div className="mt-3">
+                            <button
+                              type="button"
+                              onClick={() => removeAttemptFromExam(source)}
+                              disabled={groupBusyId !== null}
+                              className={GHOST_BTN}
+                            >
+                              {t.notAnExamAttempt}
+                            </button>
+                          </div>
+                        )}
+                        {groupErrors[source.id] && (
+                          <p
+                            role="alert"
+                            className="mt-2 text-sm text-red-600 dark:text-red-400"
+                          >
+                            {groupErrors[source.id]}
+                          </p>
+                        )}
+                        {sourceError &&
+                          renderApiError(sourceError, "analyzeFailed")}
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+            ))
           )}
         </section>
       )}

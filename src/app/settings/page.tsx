@@ -53,6 +53,10 @@ interface LocalCopy {
   apiKeyHelp: string;
   apiKeySaved: string;
   testNote: string;
+  testHintTimeout: string;
+  testHintNetwork: string;
+  testHintTokens: string;
+  testHintApiKey: string;
 }
 
 // Local labels only: dictionaries.ts is owned elsewhere, so new copy lives here.
@@ -61,23 +65,63 @@ const LOCAL_COPY: Record<"en" | "es", LocalCopy> = {
     presetLabel: "Provider preset",
     presetCustom: "Custom",
     presetHint:
-      "Fills Base URL and models only. It does not change your API key or save anything — press Save when ready.",
+      "Fills Base URL and models only. It does not test or save anything and does not change your API key — press Save when ready.",
     apiKeyHelp:
       "Stored encrypted on the server and never shown again. Leave blank to keep the saved key.",
     apiKeySaved: "A key is already saved.",
     testNote: "Test sends 1 small request.",
+    testHintTimeout:
+      "The provider took too long to answer. Wait and try once more, or switch to the OpenRouter preset model.",
+    testHintNetwork:
+      "Could not reach the provider. Check the Base URL and your connection, then try once more.",
+    testHintTokens:
+      "That model ran out of output tokens while reasoning. Use the OpenRouter preset (gpt-4o-mini) for chat.",
+    testHintApiKey: "The API key was rejected. Check the key and save again.",
   },
   es: {
     presetLabel: "Preajuste del proveedor",
     presetCustom: "Personalizado",
     presetHint:
-      "Solo completa la URL base y los modelos. No cambia tu clave API ni guarda nada: presioná Guardar cuando estés listo.",
+      "Solo completa la URL base y los modelos. No prueba ni guarda nada y no cambia tu clave API: presioná Guardar cuando estés listo.",
     apiKeyHelp:
       "Se guarda cifrada en el servidor y nunca vuelve a mostrarse. Dejala en blanco para conservar la clave guardada.",
     apiKeySaved: "Ya hay una clave guardada.",
     testNote: "Probar envía 1 solicitud pequeña.",
+    testHintTimeout:
+      "El proveedor tardó demasiado en responder. Esperá y probá una vez más, o cambiá al modelo preajustado de OpenRouter.",
+    testHintNetwork:
+      "No se pudo llegar al proveedor. Revisá la URL base y tu conexión, y probá una vez más.",
+    testHintTokens:
+      "Ese modelo se quedó sin tokens de salida mientras razonaba. Usá el preajuste de OpenRouter (gpt-4o-mini) para chat.",
+    testHintApiKey: "La clave API fue rechazada. Revisá la clave y guardá de nuevo.",
   },
 };
+
+// Presentation only: pick one hint from the error text. No extra requests.
+function getTestErrorHint(error: string, copy: LocalCopy): string | null {
+  const message = error.toLowerCase();
+  if (message.includes("timed out") || message.includes("timeout")) {
+    return copy.testHintTimeout;
+  }
+  if (message.includes("401") || message.includes("403")) {
+    return copy.testHintApiKey;
+  }
+  if (
+    message.includes("max_output_tokens") ||
+    message.includes("no content")
+  ) {
+    return copy.testHintTokens;
+  }
+  if (
+    message.includes("failed") ||
+    message.includes("econnreset") ||
+    message.includes("enotfound") ||
+    message.includes("fetch")
+  ) {
+    return copy.testHintNetwork;
+  }
+  return null;
+}
 
 async function readJson<T>(res: Response): Promise<T | null> {
   try {
@@ -222,6 +266,8 @@ export default function SettingsPage() {
     }
   };
 
+  const testHint = testError ? getTestErrorHint(testError, copy) : null;
+
   return (
     <main className="mx-auto w-full max-w-2xl flex-1 px-4 py-8">
       <h1 className="text-2xl font-bold tracking-tight">{t.settingsTitle}</h1>
@@ -336,15 +382,20 @@ export default function SettingsPage() {
           <span className="text-xs text-zinc-500 dark:text-zinc-400">
             {copy.testNote}
           </span>
-          {testResult && (
-            <span className="text-xs text-emerald-600">{testResult}</span>
-          )}
-          {testError && (
-            <span className="text-xs text-red-600 dark:text-red-400">
-              {testError}
-            </span>
-          )}
         </div>
+        {testResult && (
+          <p className="text-xs text-emerald-600">{testResult}</p>
+        )}
+        {testError && (
+          <div>
+            <p className="text-xs text-red-600 dark:text-red-400">{testError}</p>
+            {testHint && (
+              <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
+                {testHint}
+              </p>
+            )}
+          </div>
+        )}
       </form>
     </main>
   );

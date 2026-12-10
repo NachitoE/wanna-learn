@@ -21,6 +21,64 @@ interface ApiErrorBody {
   error?: string;
 }
 
+type PresetId = "custom" | "openrouter" | "openai";
+
+const PROVIDER_PRESETS: Record<
+  Exclude<PresetId, "custom">,
+  {
+    baseUrl: string;
+    modeloChat: string;
+    modeloVision: string;
+    modeloEmbedding: string;
+  }
+> = {
+  openrouter: {
+    baseUrl: "https://openrouter.ai/api/v1",
+    modeloChat: "openai/gpt-4o-mini",
+    modeloVision: "openai/gpt-4o-mini",
+    modeloEmbedding: "openai/text-embedding-3-small",
+  },
+  openai: {
+    baseUrl: "https://api.openai.com/v1",
+    modeloChat: "gpt-4o-mini",
+    modeloVision: "gpt-4o-mini",
+    modeloEmbedding: "text-embedding-3-small",
+  },
+};
+
+interface LocalCopy {
+  presetLabel: string;
+  presetCustom: string;
+  presetHint: string;
+  apiKeyHelp: string;
+  apiKeySaved: string;
+  testNote: string;
+}
+
+// Local labels only: dictionaries.ts is owned elsewhere, so new copy lives here.
+const LOCAL_COPY: Record<"en" | "es", LocalCopy> = {
+  en: {
+    presetLabel: "Provider preset",
+    presetCustom: "Custom",
+    presetHint:
+      "Fills Base URL and models only. It does not change your API key or save anything — press Save when ready.",
+    apiKeyHelp:
+      "Stored encrypted on the server and never shown again. Leave blank to keep the saved key.",
+    apiKeySaved: "A key is already saved.",
+    testNote: "Test sends 1 small request.",
+  },
+  es: {
+    presetLabel: "Preajuste del proveedor",
+    presetCustom: "Personalizado",
+    presetHint:
+      "Solo completa la URL base y los modelos. No cambia tu clave API ni guarda nada: presioná Guardar cuando estés listo.",
+    apiKeyHelp:
+      "Se guarda cifrada en el servidor y nunca vuelve a mostrarse. Dejala en blanco para conservar la clave guardada.",
+    apiKeySaved: "Ya hay una clave guardada.",
+    testNote: "Probar envía 1 solicitud pequeña.",
+  },
+};
+
 async function readJson<T>(res: Response): Promise<T | null> {
   try {
     return (await res.json()) as T;
@@ -31,7 +89,9 @@ async function readJson<T>(res: Response): Promise<T | null> {
 
 export default function SettingsPage() {
   const { t, locale } = useLocale();
+  const copy = LOCAL_COPY[locale];
 
+  const [preset, setPreset] = useState<PresetId>("custom");
   const [baseUrl, setBaseUrl] = useState("");
   const [modeloChat, setModeloChat] = useState("");
   const [modeloVision, setModeloVision] = useState("");
@@ -54,6 +114,17 @@ export default function SettingsPage() {
     setModeloVision(config.modeloVision ?? "");
     setModeloEmbedding(config.modeloEmbedding ?? "");
     setHasApiKey(config.hasApiKey);
+  };
+
+  // Form-fill convenience only: no fetch, no save, API key field untouched.
+  const applyPreset = (next: PresetId) => {
+    setPreset(next);
+    if (next === "custom") return;
+    const presetValues = PROVIDER_PRESETS[next];
+    setBaseUrl(presetValues.baseUrl);
+    setModeloChat(presetValues.modeloChat);
+    setModeloVision(presetValues.modeloVision);
+    setModeloEmbedding(presetValues.modeloEmbedding);
   };
 
   useEffect(() => {
@@ -167,6 +238,21 @@ export default function SettingsPage() {
 
       <form className="mt-6 space-y-4" onSubmit={onSave}>
         <label className="block">
+          <span className="mb-1 block text-sm font-medium">{copy.presetLabel}</span>
+          <select
+            className={inputClass}
+            value={preset}
+            onChange={(e) => applyPreset(e.target.value as PresetId)}
+          >
+            <option value="custom">{copy.presetCustom}</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="openai">OpenAI</option>
+          </select>
+          <span className="mt-1 block text-xs text-zinc-500 dark:text-zinc-400">
+            {copy.presetHint}
+          </span>
+        </label>
+        <label className="block">
           <span className="mb-1 block text-sm font-medium">{t.baseUrl}</span>
           <input
             className={inputClass}
@@ -212,6 +298,10 @@ export default function SettingsPage() {
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
           />
+          <span className="mt-1 block text-xs text-zinc-500 dark:text-zinc-400">
+            {copy.apiKeyHelp}
+            {hasApiKey ? ` ${copy.apiKeySaved}` : ""}
+          </span>
         </label>
 
         <div className="flex items-center justify-between rounded-md border border-zinc-200 p-3 dark:border-zinc-800">
@@ -227,7 +317,7 @@ export default function SettingsPage() {
         )}
         {saved && <span className="block text-xs text-emerald-600">{t.saved}</span>}
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="submit"
             disabled={saving}
@@ -243,6 +333,9 @@ export default function SettingsPage() {
           >
             {testing ? t.testing : t.testConnection}
           </button>
+          <span className="text-xs text-zinc-500 dark:text-zinc-400">
+            {copy.testNote}
+          </span>
           {testResult && (
             <span className="text-xs text-emerald-600">{testResult}</span>
           )}

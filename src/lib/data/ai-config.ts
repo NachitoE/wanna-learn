@@ -2,7 +2,7 @@ import "server-only";
 
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
-import type { Locale } from "@/lib/supabase/types";
+import type { Locale, TablesInsert } from "@/lib/supabase/types";
 
 /**
  * Server-side DAL for `user_ai_config` (SPEC §4/§5/§12).
@@ -37,34 +37,7 @@ export const DEFAULT_SAFE_AI_CONFIG: SafeAiConfig = {
 const SAFE_SELECT =
   "base_url, modelo_chat, modelo_vision, modelo_embedding, embedding_dim, locale";
 
-// The hand-written `Database` generics resolve projected rows to `never`
-// with the installed @supabase/supabase-js version, so query results are
-// cast to these explicit row shapes at the DAL boundary (server-only file).
-interface SafeAiConfigRow {
-  base_url: string | null;
-  modelo_chat: string | null;
-  modelo_vision: string | null;
-  modelo_embedding: string | null;
-  embedding_dim: number | null;
-  locale: Locale;
-}
-
-interface EncryptedApiKeyRow {
-  api_key_cifrada: string | null;
-  api_key_iv: string | null;
-}
-
-interface UpsertAiConfigRow {
-  user_id: string;
-  locale: Locale;
-  base_url: string | null;
-  modelo_chat: string | null;
-  modelo_vision: string | null;
-  modelo_embedding: string | null;
-  embedding_dim: number;
-  api_key_cifrada?: string;
-  api_key_iv?: string;
-}
+type UpsertAiConfigRow = TablesInsert<"user_ai_config">;
 
 export type AiConfigAuthResult =
   | { ok: true; supabase: SupabaseServerClient; userId: string }
@@ -131,7 +104,7 @@ export async function getSafeAiConfig(
     .maybeSingle();
 
   if (error) throw new Error(error.message);
-  const row = data as unknown as SafeAiConfigRow | null;
+  const row = data;
   if (!row) return { ...DEFAULT_SAFE_AI_CONFIG };
 
   return {
@@ -160,7 +133,7 @@ export async function getStoredEncryptedApiKey(
     .maybeSingle();
 
   if (error) throw new Error(error.message);
-  const row = data as unknown as EncryptedApiKeyRow | null;
+  const row = data;
   if (!row?.api_key_cifrada || !row.api_key_iv) return null;
   return { ciphertext: row.api_key_cifrada, iv: row.api_key_iv };
 }
@@ -199,7 +172,7 @@ export async function upsertAiConfig(
 
   const { error } = await supabase
     .from("user_ai_config")
-    .upsert(payload as never, { onConflict: "user_id" });
+    .upsert(payload, { onConflict: "user_id" });
 
   if (error) throw new Error(error.message);
 }

@@ -1,14 +1,11 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "../supabase/types";
 
 /**
- * Untyped-schema Supabase client for the ingestion/quiz backends.
+ * Typed-schema Supabase client for the ingestion/quiz backends.
  *
- * The hand-written `Database` types in `lib/supabase/types.ts` declare rows
- * as `interface`s, which lack the implicit index signature postgrest-js
- * requires (`GenericTable.Row extends Record<string, unknown>`); with the
- * installed postgrest-js every table operation on a `Database`-typed client
- * therefore resolves to `never`. Runtime behavior is identical — rows are
- * cast to the `*Row` types at each boundary instead.
+ * `Database` is generated from the live schema (see
+ * `lib/supabase/types.ts`), so table operations infer their row/insert
+ * types instead of resolving to `never`.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type DbClient = SupabaseClient<any, any, any>;
+export type DbClient = SupabaseClient<Database>;

@@ -2,19 +2,13 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import {
-  seedSubjects,
   type Source,
   type SourceKind,
   type Subject,
 } from "./mock-data";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
-import type {
-  FuenteRow,
-  FuenteTipo,
-  MateriaRow,
-  TemaRow,
-} from "@/lib/supabase/types";
+
 
 const KEY = "wl-subjects";
 const listeners = new Set<() => void>();
@@ -22,10 +16,14 @@ const listeners = new Set<() => void>();
 let cachedRaw: string | null = null;
 let cachedSubjects: Subject[] | null = null;
 
+// Stable empty snapshot (no dummy/seed subjects are ever shown).
+const EMPTY_SUBJECTS: Subject[] = [];
+
 // Remote (Supabase) state. `null` means "no authenticated remote data"
-// (anonymous, not loaded yet, or the remote load failed) and the store
-// falls back to the localStorage snapshot below. An authenticated user
-// with zero subjects gets an empty array here — never the seed.
+// (anonymous or not loaded yet) and the store falls back to the
+// localStorage snapshot below (user-created subjects only, else empty).
+// An authenticated user with zero subjects — or a failed remote load —
+// gets an empty array here, never seed/dummy data.
 let remoteSubjects: Subject[] | null = null;
 let remoteUserId: string | null = null;
 let remoteLoadingFor: string | null = null;
@@ -47,21 +45,21 @@ function getLocalSnapshot(): Subject[] {
   try {
     raw = window.localStorage.getItem(KEY);
   } catch {
-    return seedSubjects;
+    return EMPTY_SUBJECTS;
   }
-  if (!raw) return seedSubjects;
+  if (!raw) return EMPTY_SUBJECTS;
   if (raw === cachedRaw && cachedSubjects) return cachedSubjects;
   try {
     const parsed = JSON.parse(raw) as Subject[];
-    if (Array.isArray(parsed) && parsed.length > 0) {
+    if (Array.isArray(parsed)) {
       cachedRaw = raw;
       cachedSubjects = parsed;
       return parsed;
     }
   } catch {
-    // corrupted storage -> seed
+    // corrupted storage -> empty
   }
-  return seedSubjects;
+  return EMPTY_SUBJECTS;
 }
 
 function getSnapshot(): Subject[] {
@@ -69,7 +67,7 @@ function getSnapshot(): Subject[] {
 }
 
 function getServerSnapshot(): Subject[] {
-  return seedSubjects;
+  return EMPTY_SUBJECTS;
 }
 
 function persistLocal(next: Subject[]) {
@@ -109,12 +107,19 @@ function makeLocalSubject(name: string): Subject {
   };
 }
 
-const KIND_BY_TIPO: Record<FuenteTipo, SourceKind> = {
-  nota: "note",
-  pdf: "pdf",
-  imagen: "image",
-  examen: "exam",
-};
+/** Map the DB `fuentes.tipo` text value to the UI source kind. */
+function kindForTipo(tipo: string): SourceKind {
+  switch (tipo) {
+    case "pdf":
+      return "pdf";
+    case "imagen":
+      return "image";
+    case "examen":
+      return "exam";
+    default:
+      return "note";
+  }
+}
 
 type RemoteClient = ReturnType<typeof createClient>;
 
@@ -141,18 +146,16 @@ async function fetchRemoteSubjects(supabase: RemoteClient, userId: string): Prom
   if (temasRes.error) throw temasRes.error;
   if (fuentesRes.error) throw fuentesRes.error;
 
-  // PostgREST infers `never` rows for this hand-written Database type
-  // (no __InternalSupabase metadata); cast to the row types in types.ts.
-  const materias = (materiasRes.data ?? []) as unknown as MateriaRow[];
-  const temas = (temasRes.data ?? []) as unknown as TemaRow[];
-  const fuentes = (fuentesRes.data ?? []) as unknown as FuenteRow[];
+  const materias = materiasRes.data ?? [];
+  const temas = temasRes.data ?? [];
+  const fuentes = fuentesRes.data ?? [];
 
   const sourcesByTema = new Map<string, Source[]>();
   const orphansByMateria = new Map<string, Source[]>();
   for (const fuente of fuentes) {
     const source: Source = {
       id: fuente.id,
-      kind: KIND_BY_TIPO[fuente.tipo],
+      kind: kindForTipo(fuente.tipo),
       title: fuente.titulo,
       body: fuente.md_content ?? fuente.extracted_md ?? undefined,
       status: fuente.estado_ingesta === "lista" ? "ready" : "processing",
@@ -205,10 +208,10 @@ async function loadRemoteForUser(supabase: RemoteClient, userId: string) {
     remoteUserId = userId;
   } catch (error) {
     console.warn(
-      "[store] Failed to load subjects from Supabase; falling back to the local store.",
+      "[store] Failed to load subjects from Supabase; showing no subjects.",
       error,
     );
-    remoteSubjects = null;
+    remoteSubjects = EMPTY_SUBJECTS;
     remoteUserId = null;
   } finally {
     if (remoteLoadingFor === userId) remoteLoadingFor = null;
@@ -283,18 +286,18 @@ export function useSubjects() {
 
         const { data: materiaData, error: materiaError } = await supabase
           .from("materias")
-          .insert({ user_id: userId, nombre: name.trim() } as never)
+          .insert({ user_id: userId, nombre: name.trim() })
           .select()
           .single();
         if (materiaError) throw materiaError;
-        const materia = materiaData as unknown as MateriaRow;
+        const materia = materiaData;
 
         const { error: temaError } = await supabase.from("temas").insert({
           user_id: userId,
           materia_id: materia.id,
           titulo: "General",
           orden: 0,
-        } as never);
+        });
         if (temaError) {
           console.warn("[store] Subject created without its default topic.", temaError);
         }
@@ -326,7 +329,7 @@ export function useSubjects() {
         try {
           const { error } = await createClient()
             .from("fuentes")
-            .update({ md_content: body } as never)
+            .update({ md_content: body })
             .eq("id", sourceId);
           if (error) throw error;
         } catch (err) {

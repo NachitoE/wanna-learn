@@ -281,6 +281,17 @@ async function fetchFocusChunks(
   if (!vector || vector.length === 0) {
     throw new Error("generateQuiz: embedding provider returned no vector for the focus prompt.");
   }
+  // Dimension check BEFORE the match_chunks RPC: chunks.embedding is
+  // vector(1536), so a mismatched embedding model must fail loudly instead
+  // of silently degrading to the even sample below. This throw is NOT caught
+  // by the sampling fallback in this function (that fallback only covers RPC
+  // errors / empty results) nor in generateQuiz, so it propagates to the
+  // route, which returns it as a generation error ({ ok:false, error }).
+  if (vector.length !== 1536) {
+    throw new Error(
+      `Embedding model returned ${vector.length} dimensions; expected 1536.`
+    );
+  }
 
   const rpcClient = supabase as unknown as RpcMatchClient;
   const { data, error } = await rpcClient.rpc("match_chunks", {

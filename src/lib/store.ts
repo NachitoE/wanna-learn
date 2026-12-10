@@ -33,6 +33,29 @@ let remoteInitialized = false;
  *  subjects unknown" apart from "loaded, genuinely zero subjects". */
 let remoteSettled = false;
 
+/** Monotonic epoch, incremented at the start of every remote fetch
+ *  (`loadRemoteForUser` / `refreshSubjects` / `addSubject`). A fetch may
+ *  apply its result only while its epoch is still the latest AND it was
+ *  started for the still-current remote user; stale results (user
+ *  switched/signed out, or a newer fetch started meanwhile) are dropped
+ *  silently so they can never resurrect another user's subjects or
+ *  clobber newer state. `clearRemote` bumps the epoch to invalidate any
+ *  in-flight fetch for the previous user. */
+let remoteEpoch = 0;
+/** User id the latest remote fetch was started for (the "current" remote
+ *  user while a load is pending, before `remoteUserId` is set on success). */
+let remoteRequestedUserId: string | null = null;
+
+function beginRemoteFetch(userId: string): number {
+  remoteRequestedUserId = userId;
+  remoteEpoch += 1;
+  return remoteEpoch;
+}
+
+function isLatestRemoteFetch(epoch: number, userId: string): boolean {
+  return epoch === remoteEpoch && remoteRequestedUserId === userId;
+}
+
 function notifyListeners() {
   listeners.forEach((listener) => listener());
 }
@@ -171,7 +194,111 @@ function applySourceRemoved(list: Subject[], subjectId: string, sourceId: string
   );
 }
 
-function applySourceBody(list: Subject[], subjectId: string, sourceId: string, body: string): Subject[] {
+function findSourceLocation(
+  list: Subject[],
+  subjectId: string,
+  sourceId: string,
+): { topicId: string; source: Source } | null {
+  for (const subject of list) {
+    if (subject.id !== subjectId) continue;
+    for (const topic of subject.topics) {
+      const source = topic.sources.find((s) => s.id === sourceId);
+      if (source) return { topicId: topic.id, source };
+    }
+    return null;
+  }
+  return null;
+}
+
+function sameTags(a: string[], b: string[]): boolean {
+  const left = normalizeStoredTags(a);
+  const right = normalizeStoredTags(b);
+  return (
+    left.length === right.length &&
+    left.every((tag, i) => tag.toLowerCase() === right[i].toLowerCase())
+  );
+}
+
+/** Surgical rollback of an optimistic `updateSourceMeta`: restores ONLY
+ *  the requested fields (`temaId` / `tags`) of that one source to their
+ *  pre-edit values, and only when the source still carries the optimistic
+ *  values (a newer concurrent edit to the same field is preserved).
+ *  Every other source/subject/field in the current list is untouched —
+ *  unlike a whole-array snapshot restore. Returns the same reference
+ *  when nothing needs rolling back. */
+function rollbackSourceMeta(
+  list: Subject[],
+  subjectId: string,
+  sourceId: string,
+  prev: { topicId: string; tags?: string[] },
+  optimistic: { topicId: string; tags?: string[] },
+  fields: { tema: boolean; tags: boolean },
+): Subject[] {
+  const current = findSourceLocation(list, subjectId, sourceId);
+  if (!current) return list;
+  const subject = list.find((s) => s.id === subjectId);
+  if (!subject) return list;
+
+  const rollbackTema =
+    fields.tema &&
+    current.topicId === optimistic.topicId &&
+    current.topicId !== prev.topicId &&
+    subject.topics.some((topic) => topic.id === prev.topicId);
+  const rollbackTags =
+    fields.tags &&
+    optimistic.tags !== undefined &&
+    sameTags(current.source.tags ?? [], optimistic.tags) &&
+    !sameTags(current.source.tags ?? [], prev.tags ?? []);
+  if (!rollbackTema && !rollbackTags) return list;
+
+  const updated: Source = { ...current.source };
+  if (rollbackTags) {
+    if (prev.tags && prev.tags.length > 0) {
+      updated.tags = normalizeStoredTags(prev.tags);
+    } else {
+      delete updated.tags;
+    }
+  }
+  if (!rollbackTema) {
+    // Tags-only rollback: replace the source in place so its position in
+    // the topic is preserved.
+    return list.map((s) => {
+      if (s.id !== subjectId) return s;
+      return {
+        ...s,
+        topics: s.topics.map((topic) =>
+          topic.sources.some((source) => source.id === sourceId)
+            ? {
+                ...topic,
+                sources: topic.sources.map((source) =>
+                  source.id === sourceId ? updated : source,
+                ),
+              }
+            : topic,
+        ),
+      };
+    });
+  }
+
+  return list.map((s) => {
+    if (s.id !== subjectId) return s;
+    return {
+      ...s,
+      topics: s.topics.map((topic) => {
+        const without = topic.sources.filter((source) => source.id !== sourceId);
+        return without.length === topic.sources.length
+          ? topic
+          : {
+              ...topic,
+              sources:
+                topic.id === prev.topicId ? [...without, updated] : without,
+            };
+      }),
+    };
+  });
+}
+
+function applySourceBody(list: Subject[], subjectId: string, sourceId: string, body: string | undefined): Subject[] {
   return list.map((subject) =>
     subject.id !== subjectId
       ? subject
@@ -197,18 +324,30 @@ function makeLocalSubject(name: string): Subject {
   };
 }
 
+/** DB `fuentes.tipo` text value -> UI source kind (`media` is the
+ *  images/videos/gifs category; the `SourceKind` union in mock-data.ts
+ *  includes `"media"`). Typed as a loose `Record` so unknown `tipo`
+ *  values from the DB still fall back to `"note"` in `kindForTipo`. */
+const KIND_BY_TIPO: Record<string, SourceKind> = {
+  pdf: "pdf",
+  imagen: "image",
+  examen: "exam",
+  media: "media",
+};
+
+/** UI source kind -> DB `fuentes.tipo` text value (reverse mapping for
+ *  create/upload paths; there was none in this file before). */
+export const TIPO_BY_KIND: Record<string, string> = {
+  note: "nota",
+  pdf: "pdf",
+  image: "imagen",
+  exam: "examen",
+  media: "media",
+};
+
 /** Map the DB `fuentes.tipo` text value to the UI source kind. */
 function kindForTipo(tipo: string): SourceKind {
-  switch (tipo) {
-    case "pdf":
-      return "pdf";
-    case "imagen":
-      return "image";
-    case "examen":
-      return "exam";
-    default:
-      return "note";
-  }
+  return KIND_BY_TIPO[tipo] ?? "note";
 }
 
 type RemoteClient = ReturnType<typeof createClient>;
@@ -307,11 +446,20 @@ async function fetchRemoteSubjects(supabase: RemoteClient, userId: string): Prom
 async function loadRemoteForUser(supabase: RemoteClient, userId: string) {
   if (remoteLoadingFor === userId) return;
   if (remoteUserId === userId && remoteSubjects !== null) return;
+  const epoch = beginRemoteFetch(userId);
   remoteLoadingFor = userId;
+  // A new user's load is pending again: `loading` must cover this window,
+  // not just the very first load of the session.
+  const wasSettled = remoteSettled;
+  remoteSettled = false;
+  if (wasSettled) notifyListeners();
   try {
-    remoteSubjects = await fetchRemoteSubjects(supabase, userId);
+    const subjects = await fetchRemoteSubjects(supabase, userId);
+    if (!isLatestRemoteFetch(epoch, userId)) return;
+    remoteSubjects = subjects;
     remoteUserId = userId;
   } catch (error) {
+    if (!isLatestRemoteFetch(epoch, userId)) return;
     console.warn(
       "[store] Failed to load subjects from Supabase; showing no subjects.",
       error,
@@ -319,19 +467,29 @@ async function loadRemoteForUser(supabase: RemoteClient, userId: string) {
     remoteSubjects = EMPTY_SUBJECTS;
     remoteUserId = null;
   } finally {
-    remoteSettled = true;
     if (remoteLoadingFor === userId) remoteLoadingFor = null;
-    notifyListeners();
+    // Only the latest fetch for the still-current user settles/notifies;
+    // a stale fetch's finally must not settle over a newer pending load.
+    if (isLatestRemoteFetch(epoch, userId)) {
+      remoteSettled = true;
+      notifyListeners();
+    }
   }
 }
 
 function clearRemote() {
-  if (remoteSubjects !== null || remoteUserId !== null) {
-    remoteSubjects = null;
-    remoteUserId = null;
-    remoteSettled = false;
-    notifyListeners();
-  }
+  // Invalidate any in-flight fetch for the previous user and mark the
+  // (now known-anonymous) session settled: there is no remote load
+  // pending, so `loading` must not stay true for a signed-out user.
+  remoteEpoch += 1;
+  remoteRequestedUserId = null;
+  remoteLoadingFor = null;
+  const hadRemote = remoteSubjects !== null || remoteUserId !== null;
+  const wasSettled = remoteSettled;
+  remoteSubjects = null;
+  remoteUserId = null;
+  remoteSettled = true;
+  if (hadRemote || !wasSettled) notifyListeners();
 }
 
 function getRemoteSettledSnapshot(): boolean {
@@ -353,10 +511,34 @@ function ensureRemoteSubscription() {
     .getSession()
     .then(({ data }) => {
       const user = data.session?.user;
-      if (user) void loadRemoteForUser(supabase, user.id);
+      if (user) {
+        void loadRemoteForUser(supabase, user.id);
+      } else if (
+        !remoteLoadingFor &&
+        remoteUserId === null &&
+        remoteRequestedUserId === null &&
+        !remoteSettled
+      ) {
+        // Auth is known and there is no signed-in user: nothing will
+        // load remotely, so the initial-load window ends here instead
+        // of leaving `loading` true forever for anonymous users. (If a
+        // load for a user is already pending via onAuthStateChange, it
+        // owns settling — don't mark settled over it.)
+        remoteSettled = true;
+        notifyListeners();
+      }
     })
     .catch((error) => {
       console.warn("[store] Failed to read the Supabase session; using the local store.", error);
+      if (
+        !remoteLoadingFor &&
+        remoteUserId === null &&
+        remoteRequestedUserId === null &&
+        !remoteSettled
+      ) {
+        remoteSettled = true;
+        notifyListeners();
+      }
     });
 
   supabase.auth.onAuthStateChange((_event, session) => {
@@ -389,20 +571,54 @@ function localId(prefix: string): string {
  *  snapshot) when anonymous/unconfigured or the reload fails. */
 export async function refreshSubjects(): Promise<Subject[]> {
   if (!isSupabaseConfigured) return getLocalSnapshot();
+  let epoch: number | null = null;
+  let fetchUserId: string | null = null;
   try {
     const supabase = createClient();
     const {
       data: { session },
     } = await supabase.auth.getSession();
     const user = session?.user;
-    if (!user) return getSnapshot();
-    remoteSubjects = await fetchRemoteSubjects(supabase, user.id);
+    if (!user) {
+      // Auth known anonymous and no load pending: end the initial-load
+      // window rather than leaving `loading` true forever.
+      if (
+        !remoteLoadingFor &&
+        remoteUserId === null &&
+        remoteRequestedUserId === null &&
+        !remoteSettled
+      ) {
+        remoteSettled = true;
+        notifyListeners();
+      }
+      return getSnapshot();
+    }
+    fetchUserId = user.id;
+    epoch = beginRemoteFetch(user.id);
+    const subjects = await fetchRemoteSubjects(supabase, user.id);
+    // Stale (newer fetch started, or user switched/signed out meanwhile):
+    // drop silently and keep whatever the current fetch/state holds.
+    if (!isLatestRemoteFetch(epoch, user.id)) return getSnapshot();
+    remoteSubjects = subjects;
     remoteUserId = user.id;
     remoteSettled = true;
     notifyListeners();
     return remoteSubjects;
   } catch (error) {
+    if (
+      epoch !== null &&
+      fetchUserId !== null &&
+      !isLatestRemoteFetch(epoch, fetchUserId)
+    ) {
+      return getSnapshot();
+    }
     console.warn("[store] refreshSubjects failed; keeping current subjects.", error);
+    // If this refresh was the fetch that superseded the initial load,
+    // its failure still ends the load window (subjects kept as-is).
+    if (epoch !== null && !remoteSettled) {
+      remoteSettled = true;
+      notifyListeners();
+    }
     return getSnapshot();
   }
 }
@@ -536,13 +752,17 @@ export async function createSourceNote(
 /** Update a source's topic assignment and/or stored tags.
  *  Applies optimistically to the store, then (remote mode) PATCHes
  *  `/api/sources/[id]`; if that endpoint is not available yet it falls
- *  back to direct `fuentes` updates (tema_id, then tags) and tolerates
- *  their failure — the optimistic UI state is kept either way. */
+ *  back to direct `fuentes` updates (tema_id, then tags).
+ *  Resolves `true` only when the PATCH (or, on PATCH failure, the whole
+ *  relevant direct fallback) actually succeeded — in local mode, once
+ *  persisted. On remote failure it surgically rolls back ONLY the fields
+ *  this call changed (`temaId`/`tags`, and only a fallback field that did
+ *  not itself save) for that one source, warns, and resolves `false`. */
 export async function updateSourceMeta(
   subjectId: string,
   sourceId: string,
   meta: { temaId?: string | null; tags?: string[] },
-): Promise<void> {
+): Promise<boolean> {
   const tags = meta.tags ? normalizeStoredTags(meta.tags) : undefined;
   const payload = {
     ...(meta.temaId !== undefined ? { temaId: meta.temaId } : {}),
@@ -550,61 +770,104 @@ export async function updateSourceMeta(
   };
 
   if (remoteSubjects !== null && isSupabaseConfigured) {
+    // Pre-edit location/tags of just this source, for surgical rollback.
+    const prevLocation = findSourceLocation(remoteSubjects, subjectId, sourceId);
+    const prevSubject = remoteSubjects.find((s) => s.id === subjectId);
+    const prev = prevLocation
+      ? { topicId: prevLocation.topicId, tags: prevLocation.source.tags }
+      : null;
+    // Topic the optimistic apply will land the source in (mirrors
+    // `applySourceMeta`: unknown/synthetic targets keep the source put).
+    const optimisticTopicId = prev
+      ? meta.temaId !== undefined &&
+        meta.temaId &&
+        prevSubject?.topics.some((topic) => topic.id === meta.temaId)
+        ? meta.temaId
+        : prev.topicId
+      : null;
+
     remoteSubjects = applySourceMeta(remoteSubjects, subjectId, sourceId, {
       temaId: meta.temaId,
       tags,
     });
     notifyListeners();
 
-    void (async () => {
-      let patched = false;
-      try {
-        const res = await fetch(`/api/sources/${sourceId}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        patched = res.ok;
-        if (!res.ok) {
-          console.warn(
-            `[store] PATCH /api/sources/${sourceId} responded ${res.status}; falling back to direct fuentes update.`,
-          );
-        }
-      } catch (error) {
-        console.warn("[store] PATCH /api/sources/[id] failed; falling back to direct fuentes update.", error);
+    const rollback = (fields: { tema: boolean; tags: boolean }) => {
+      if (remoteSubjects === null || !prev || optimisticTopicId === null) return;
+      const next = rollbackSourceMeta(
+        remoteSubjects,
+        subjectId,
+        sourceId,
+        prev,
+        { topicId: optimisticTopicId, tags },
+        fields,
+      );
+      if (next !== remoteSubjects) {
+        remoteSubjects = next;
+        notifyListeners();
       }
-      if (patched) return;
-      try {
-        const supabase = createClient();
-        if (meta.temaId !== undefined) {
-          const temaId =
-            meta.temaId && isUuidValue(meta.temaId) ? meta.temaId : null;
-          const { error } = await supabase
-            .from("fuentes")
-            .update({ tema_id: temaId })
-            .eq("id", sourceId);
-          if (error) throw error;
-        }
-        if (tags) {
-          // `tags` column lands with the backend migration; cast so the
-          // call compiles against today's generated types and simply
-          // fails (caught) on databases where the column is absent.
-          const { error } = await supabase
-            .from("fuentes")
-            .update({ tags } as never)
-            .eq("id", sourceId);
-          if (error) throw error;
-        }
-      } catch (error) {
-        console.warn("[store] Direct fuentes meta update failed; keeping optimistic UI state.", error);
+    };
+
+    let patched = false;
+    try {
+      const res = await fetch(`/api/sources/${sourceId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      patched = res.ok;
+      if (!res.ok) {
+        console.warn(
+          `[store] PATCH /api/sources/${sourceId} responded ${res.status}; falling back to direct fuentes update.`,
+        );
       }
-    })();
-    return;
+    } catch (error) {
+      console.warn("[store] PATCH /api/sources/[id] failed; falling back to direct fuentes update.", error);
+    }
+    if (patched) return true;
+
+    // Direct fallback, tracked per field: a field that did save remotely
+    // must not be rolled back locally just because a later field failed.
+    let temaSaved = meta.temaId === undefined;
+    let tagsSaved = tags === undefined;
+    try {
+      const supabase = createClient();
+      if (meta.temaId !== undefined) {
+        const temaId =
+          meta.temaId && isUuidValue(meta.temaId) ? meta.temaId : null;
+        const { error } = await supabase
+          .from("fuentes")
+          .update({ tema_id: temaId })
+          .eq("id", sourceId);
+        if (error) throw error;
+        temaSaved = true;
+      }
+      if (tags) {
+        // `tags` column lands with the backend migration; cast so the
+        // call compiles against today's generated types and simply
+        // fails (caught) on databases where the column is absent.
+        const { error } = await supabase
+          .from("fuentes")
+          .update({ tags } as never)
+          .eq("id", sourceId);
+        if (error) throw error;
+        tagsSaved = true;
+      }
+    } catch (error) {
+      console.warn(
+        "[store] Direct fuentes meta update failed; rolling back the unsaved optimistic fields.",
+        error,
+      );
+      rollback({ tema: !temaSaved, tags: !tagsSaved });
+      return false;
+    }
+    return true;
   }
 
   persistLocal(
     applySourceMeta(getSnapshot(), subjectId, sourceId, { temaId: meta.temaId, tags }),
   );
+  return true;
 }
 
 /** Delete a source (`fuentes` row).
@@ -699,7 +962,10 @@ export function useSubjects() {
           console.warn("[store] Subject created without its default topic.", temaError);
         }
 
-      remoteSubjects = await fetchRemoteSubjects(supabase, userId);
+      const epoch = beginRemoteFetch(userId);
+      const freshSubjects = await fetchRemoteSubjects(supabase, userId);
+      if (!isLatestRemoteFetch(epoch, userId)) return materia.id;
+      remoteSubjects = freshSubjects;
       remoteUserId = userId;
       remoteSettled = true;
       notifyListeners();
@@ -715,35 +981,53 @@ export function useSubjects() {
     }
   };
 
-  const updateSourceBody = (
+  // Resolves `true` only after the remote `fuentes.md_content` update
+  // succeeds (local mode: after persist). The optimistic body is applied
+  // synchronously before any await. On remote failure only this source's
+  // body is restored — and only if it still holds the optimistic value, so
+  // a newer concurrent edit (or any other source/subject edited meanwhile)
+  // is never clobbered by a whole-array snapshot restore.
+  const updateSourceBody = async (
     subjectId: string,
     sourceId: string,
     body: string,
     current: Subject[],
-  ) => {
+  ): Promise<boolean> => {
     if (remoteSubjects !== null && isSupabaseConfigured) {
-      const previous = remoteSubjects;
-      remoteSubjects = applySourceBody(previous, subjectId, sourceId, body);
+      const previousBody = findSourceLocation(remoteSubjects, subjectId, sourceId)
+        ?.source.body;
+      remoteSubjects = applySourceBody(remoteSubjects, subjectId, sourceId, body);
       notifyListeners();
 
-      void (async () => {
-        try {
-          const { error } = await createClient()
-            .from("fuentes")
-            .update({ md_content: body })
-            .eq("id", sourceId);
-          if (error) throw error;
-        } catch (err) {
-          console.warn("[store] Failed to save the source body in Supabase; rolling back.", err);
-          remoteSubjects = previous;
-          notifyListeners();
-          return;
+      try {
+        const { error } = await createClient()
+          .from("fuentes")
+          .update({ md_content: body })
+          .eq("id", sourceId);
+        if (error) throw error;
+      } catch (err) {
+        console.warn("[store] Failed to save the source body in Supabase; rolling back.", err);
+        if (remoteSubjects !== null) {
+          const currentBody = findSourceLocation(remoteSubjects, subjectId, sourceId)
+            ?.source.body;
+          if (currentBody === body) {
+            remoteSubjects = applySourceBody(
+              remoteSubjects,
+              subjectId,
+              sourceId,
+              previousBody,
+            );
+            notifyListeners();
+          }
         }
-        // Save succeeded: (re)chunk/embed the note in the background.
-        // Fire-and-forget — failures (incl. 503 when AI/embeddings are
-        // not configured, and 401) never block or revert the save and
-        // never surface UI. This is the single reindex trigger per save
-        // (uploads already go through the ingest pipeline).
+        return false;
+      }
+      // Save succeeded: (re)chunk/embed the note in the background.
+      // Fire-and-forget (not awaited) — failures (incl. 503 when
+      // AI/embeddings are not configured, and 401) never block or revert
+      // the save and never surface UI. This is the single reindex trigger
+      // per save (uploads already go through the ingest pipeline).
+      void (async () => {
         try {
           const res = await fetch(`/api/sources/${sourceId}/reindex`, {
             method: "POST",
@@ -757,10 +1041,11 @@ export function useSubjects() {
           console.warn("[store] Reindex request failed (save kept).", err);
         }
       })();
-      return;
+      return true;
     }
 
     persistLocal(applySourceBody(current, subjectId, sourceId, body));
+    return true;
   };
 
   return {
@@ -773,7 +1058,9 @@ export function useSubjects() {
     createSourceNote,
     updateSourceMeta,
     deleteSource,
-    /** True while the first remote load for a signed-in user is pending. */
+    /** True from before auth is known until the first remote load (or a
+     *  known-anonymous session) settles; false once subjects are known —
+     *  including genuinely-empty results — and for unconfigured setups. */
     loading: isSupabaseConfigured && !remoteSettledNow,
   };
 }

@@ -19,6 +19,8 @@ import type { TablesInsert } from "@/lib/supabase/types";
 /** SPEC §14 upload limits. */
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_GIF_BYTES = 10 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
 /** Absolute pre-read ceiling (largest category) so oversized bodies are
  *  rejected before being buffered in memory. */
 const MAX_ANY_BYTES = MAX_PDF_BYTES;
@@ -28,9 +30,20 @@ const EXT_BY_MIME: Record<SniffedMime, string> = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
   "image/webp": ".webp",
+  "image/gif": ".gif",
+  "video/mp4": ".mp4",
+  "video/webm": ".webm",
 };
 
 const UPLOAD_KINDS: IngestKind[] = ["pdf", "imagen", "examen"];
+
+/**
+ * Upload kind: the pipeline kinds plus `media`.
+ * `media` (MP4/WebM video, GIF) has no extractable text, so it is handled
+ * entirely in this route and never reaches `ingestUploadedSource` (whose
+ * `IngestKind` typing therefore stays unchanged).
+ */
+type UploadKind = IngestKind | "media";
 
 function jsonError(
   status: number,
@@ -66,7 +79,8 @@ function looksLikeExam(text: string): boolean {
 /**
  * POST /api/ingest/upload — multipart/form-data file upload (SPEC §6).
  *
- * Fields: `file` (required, PDF or PNG/JPEG/WebP image), `materiaId`
+ * Fields: `file` (required, PDF, PNG/JPEG/WebP/GIF image or MP4/WebM video),
+ * `materiaId`
  * (required), `temaId?`, `tags?` (comma-separated and/or repeated `tags`
  * fields), `kind?` (`pdf`/`imagen`/`examen`; auto-detected
  * from the sniffed mime + filename otherwise), `title?`.
@@ -74,6 +88,8 @@ function looksLikeExam(text: string): boolean {
  * Flow: auth → size/mime validation → insert `fuentes` row
  * (`procesando`) → upload original to the `fuentes` Storage bucket →
  * extract text (PDF: `unpdf`; image: BYOK vision OCR) → chunk + embed.
+ * `media` uploads (video/GIF) skip extraction/chunking: after the Storage
+ * upload the row is marked `lista` directly (see below).
  *
  * Responses:
  * - 201 `{ ok, fuenteId, chunkCount, extractedPreview, tipo }`
@@ -132,21 +148,62 @@ export async function POST(request: Request) {
     mime !== "application/pdf" &&
     mime !== "image/png" &&
     mime !== "image/jpeg" &&
-    mime !== "image/webp"
+    mime !== "image/webp" &&
+    mime !== "image/gif" &&
+    mime !== "video/mp4" &&
+    mime !== "video/webm"
   ) {
     return jsonError(
       415,
-      "unsupported file type: only PDF, PNG, JPEG and WebP uploads are accepted"
+      "unsupported file type: only PDF, PNG, JPEG, WebP, GIF, MP4 and WebM uploads are accepted"
     );
   }
 
   const isPdf = mime === "application/pdf";
-  const maxBytes = isPdf ? MAX_PDF_BYTES : MAX_IMAGE_BYTES;
+  const isVideo = mime === "video/mp4" || mime === "video/webm";
+  const isGif = mime === "image/gif";
+  const maxBytes = isPdf
+    ? MAX_PDF_BYTES
+    : isVideo
+      ? MAX_VIDEO_BYTES
+      : isGif
+        ? MAX_GIF_BYTES
+        : MAX_IMAGE_BYTES;
   if (bytes.byteLength > maxBytes) {
     return jsonError(
       413,
-      `file exceeds the ${isPdf ? "25 MB (PDF)" : "10 MB (image)"} upload limit`
+      `file exceeds the ${
+        isPdf ? "25 MB (PDF)" : isVideo ? "25 MB (video)" : "10 MB (image)"
+      } upload limit`
     );
+  }
+
+  // Ownership validation (mirror of PATCH /api/sources/[id]): materiaId must
+  // belong to the user, and temaId (when provided) must belong to that
+  // materia + user. Lookups run through the server (user-JWT) client, so RLS
+  // already restricts them to the user's own rows; the explicit user_id /
+  // materia_id filters keep this correct even independent of policies.
+  const { data: materia, error: materiaError } = await supabase
+    .from("materias")
+    .select("id")
+    .eq("id", materiaId)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (materiaError) return jsonError(500, materiaError.message);
+  if (!materia) return jsonError(400, "materiaId does not belong to the user");
+
+  if (temaId !== null) {
+    const { data: tema, error: temaError } = await supabase
+      .from("temas")
+      .select("id")
+      .eq("id", temaId)
+      .eq("materia_id", materiaId)
+      .eq("user_id", user.id)
+      .maybeSingle();
+    if (temaError) return jsonError(500, temaError.message);
+    if (!tema) {
+      return jsonError(400, "temaId does not belong to the materia");
+    }
   }
 
   const filename = sanitizeFilename(file.name, mime);
@@ -159,8 +216,16 @@ export async function POST(request: Request) {
     typeof kindRaw === "string" && (UPLOAD_KINDS as string[]).includes(kindRaw)
       ? (kindRaw as IngestKind)
       : null;
-  const kind: IngestKind =
-    explicitKind === "pdf" && isPdf
+  // Media mimes (video/GIF) → `media`, with one examen exception: a GIF is
+  // `examen` only when kind=examen was given explicitly AND the filename/
+  // title carries an exam hint. Videos are never examen. Static images and
+  // PDFs keep the pre-existing examen precedence (explicit examen, else hint).
+  const isMediaMime = isVideo || isGif;
+  const kind: UploadKind = isMediaMime
+    ? isGif && explicitKind === "examen" && examHint
+      ? "examen"
+      : "media"
+    : explicitKind === "pdf" && isPdf
       ? "pdf"
       : explicitKind === "imagen" && !isPdf
         ? "imagen"
@@ -223,6 +288,38 @@ export async function POST(request: Request) {
     return failAfterInsert(
       502,
       `storage upload failed: ${uploadError.message}`
+    );
+  }
+
+  // Media bypass: video/GIF have no extractable text, and the shared
+  // pipeline (`ingestUploadedSource`) rejects empty md / zero chunks. So the
+  // original stays in Storage, the row is marked `lista` directly with empty
+  // `extracted_md` and chunkCount 0 — no PDF/vision extraction, no embedding
+  // BYOK config required.
+  if (kind === "media") {
+    const { error: mediaUpdateError } = await supabase
+      .from("fuentes")
+      .update({
+        extracted_md: "",
+        estado_ingesta: "lista",
+        error_ingesta: null,
+      })
+      .eq("id", fuenteId);
+    if (mediaUpdateError) {
+      return failAfterInsert(
+        502,
+        `failed to mark media fuente as lista: ${mediaUpdateError.message}`
+      );
+    }
+    return NextResponse.json(
+      {
+        ok: true,
+        fuenteId,
+        chunkCount: 0,
+        extractedPreview: "",
+        tipo: kind,
+      },
+      { status: 201 }
     );
   }
 

@@ -19,7 +19,10 @@ export type SniffedMime =
   | "application/pdf"
   | "image/png"
   | "image/jpeg"
-  | "image/webp";
+  | "image/webp"
+  | "image/gif"
+  | "video/mp4"
+  | "video/webm";
 
 /** Vision callable shape (SPEC §12): an `AiClient` or a bare vision function. */
 export type VisionFn = (
@@ -49,7 +52,8 @@ function toUint8Array(buf: Uint8Array | ArrayBuffer): Uint8Array {
 
 /**
  * Sniff the real mime type from magic bytes (declared `File.type` is
- * client-controlled). Returns `null` for anything other than PDF/PNG/JPEG/WebP.
+ * client-controlled). Returns `null` for anything other than
+ * PDF/PNG/JPEG/WebP/GIF/MP4/WebM.
  */
 export function sniffMimeType(
   buf: Uint8Array | ArrayBuffer
@@ -74,6 +78,26 @@ export function sniffMimeType(
     b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50 // "WEBP"
   ) {
     return "image/webp";
+  }
+  if (
+    b.length >= 6 &&
+    b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38 && // "GIF8"
+    (b[4] === 0x37 || b[4] === 0x39) && // "7" (GIF87a) | "9" (GIF89a)
+    b[5] === 0x61 // "a"
+  ) {
+    return "image/gif";
+  }
+  if (
+    b.length >= 8 &&
+    b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70 // "ftyp"
+  ) {
+    return "video/mp4";
+  }
+  if (
+    b.length >= 4 &&
+    b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 // EBML
+  ) {
+    return "video/webm";
   }
   return null;
 }
@@ -120,7 +144,8 @@ export async function extractImageText(
   if (
     resolvedMime !== "image/png" &&
     resolvedMime !== "image/jpeg" &&
-    resolvedMime !== "image/webp"
+    resolvedMime !== "image/webp" &&
+    resolvedMime !== "image/gif"
   ) {
     throw new Error(
       `extractImageText: unsupported image mime "${resolvedMime ?? "unknown"}".`

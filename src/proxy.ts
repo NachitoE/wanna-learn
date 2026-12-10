@@ -41,6 +41,10 @@ export async function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
+    // Exclude the upload route: Next 16 proxies buffer the request body
+    // (10MB `proxyClientMaxBodySize` default), which would truncate the
+    // 25MB PDFs this route accepts. The route authenticates itself via
+    // `supabase.auth.getUser()` (and its server client refreshes cookies).
+    "/((?!api/ingest/upload|_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
   ],
 };

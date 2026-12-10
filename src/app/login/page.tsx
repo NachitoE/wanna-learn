@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useLocale } from "@/components/LocaleProvider";
 import { createClient } from "@/lib/supabase/client";
@@ -19,30 +19,62 @@ export default function LoginPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [needsConfirmation, setNeedsConfirmation] = useState(false);
+  // Guards synchronous double-submit (state updates are async) and tells
+  // the mount effect below that an in-flight form submit owns navigation.
+  const submittingRef = useRef(false);
+  const resendingRef = useRef(false);
 
   // Coming back from the Supabase confirmation email lands here with a
   // session in the URL: enter the app instead of showing the form again.
+  // `getSession()` alone can resolve before supabase-js finishes
+  // processing the URL session (detectSessionInUrl), so also subscribe to
+  // auth events and redirect once a session shows up either way. Without
+  // a session nothing happens (no redirect loop on /login).
   useEffect(() => {
     if (!isSupabaseConfigured) return;
     const supabase = createClient();
-    supabase.auth.getSession().then(({ data }) => {
-      if (data.session) {
-        router.replace("/");
-        router.refresh();
-      }
+    let cancelled = false;
+    let redirected = false;
+
+    const redirectOnce = (hasSession: boolean) => {
+      if (cancelled || redirected || !hasSession) return;
+      if (submittingRef.current) return;
+      redirected = true;
+      router.replace("/");
+      router.refresh();
+    };
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      redirectOnce(session !== null);
     });
+
+    supabase.auth.getSession().then(({ data }) => {
+      redirectOnce(data.session !== null);
+    });
+
+    return () => {
+      cancelled = true;
+      subscription.unsubscribe();
+    };
   }, [router]);
 
   const resendConfirmation = async () => {
-    if (!email) return;
-    const supabase = createClient();
-    const { error: resendError } = await supabase.auth.resend({
-      type: "signup",
-      email,
-      options: { emailRedirectTo: `${window.location.origin}/login` },
-    });
-    if (resendError) setError(resendError.message);
-    else setNotice(t.confirmationSent);
+    if (!email || resendingRef.current) return;
+    resendingRef.current = true;
+    try {
+      const supabase = createClient();
+      const { error: resendError } = await supabase.auth.resend({
+        type: "signup",
+        email,
+        options: { emailRedirectTo: `${window.location.origin}/login` },
+      });
+      if (resendError) setError(resendError.message);
+      else setNotice(t.confirmationSent);
+    } finally {
+      resendingRef.current = false;
+    }
   };
 
   const switchMode = () => {
@@ -63,6 +95,8 @@ export default function LoginPage() {
       return;
     }
 
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setPending(true);
     try {
       const supabase = createClient();
@@ -102,6 +136,7 @@ export default function LoginPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : t.authError);
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   };

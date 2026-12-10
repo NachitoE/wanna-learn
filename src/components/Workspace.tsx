@@ -6,7 +6,7 @@ import { useParams, useRouter } from "next/navigation";
 import { useLocale } from "./LocaleProvider";
 import { LiveMarkdownEditor } from "./LiveMarkdownEditor";
 import { useSubjects } from "@/lib/store";
-import type { Dictionary } from "@/i18n/dictionaries";
+import type { Dictionary, Locale } from "@/i18n/dictionaries";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { findBacklinks, type Source, type SourceKind } from "@/lib/mock-data";
@@ -28,6 +28,21 @@ const KIND_KEYS: Record<SourceKind, "sourceNote" | "sourcePdf" | "sourceImage" |
 };
 
 type QuizTypeKey = "mcq" | "vf" | "fill";
+
+/** Original-file viewer state per non-note source id (signed-URL fetch for
+ *  GET /api/sources/[id]/file, cached only in this component's state). */
+type SourceFileState =
+  | { status: "loading" }
+  | { status: "ok"; url: string; tipo: string; titulo: string }
+  | { status: "missing" }
+  | { status: "error"; error: string };
+
+/** Tiny local bilingual labels for the original-file viewer (no dictionary
+ *  key exists yet for these; indexed by `useLocale().locale`). */
+const SOURCE_FILE_ERROR_NOTE: Record<Locale, string> = {
+  en: "The extracted text (if any) is still available for generating quizzes.",
+  es: "El texto extraído (si hay) sigue disponible para generar quizzes.",
+};
 
 /** Explorer source-row context menu / delete-confirm popover (fixed-position). */
 type CtxMenuState = { sourceId: string; x: number; y: number };
@@ -182,6 +197,10 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   const [remoteFailed, setRemoteFailed] = useState<
     Record<string, { titulo: string; error: string | null; materiaId: string | null }>
   >({});
+  // Original-file viewer (pdf/imagen/examen): signed URL per source id,
+  // cached for this mount only (never persisted beyond component state).
+  const [sourceFileById, setSourceFileById] = useState<Record<string, SourceFileState>>({});
+  const sourceFileRequestedRef = useRef<Set<string>>(new Set());
   // Explorer row context menu (right-click / "···" button) + delete confirm.
   const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteState | null>(null);
@@ -260,6 +279,65 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     [subject],
   );
   const selected = allSources.find((s) => s.id === (selectedId ?? firstSource?.id));
+  const selectedFile = selected ? sourceFileById[selected.id] : undefined;
+  // Real uploaded fuentes have UUID ids; local demo sources (e.g. "fn-pdf")
+  // never hit the endpoint and keep the placeholder viewer below.
+  const viewerSourceId =
+    selected && selected.kind !== "note" && isUuid(selected.id) ? selected.id : null;
+
+  // Fetch the signed URL for the selected non-note source's original file
+  // (once per source id per mount; results cached in `sourceFileById`).
+  useEffect(() => {
+    if (!viewerSourceId || sourceFileRequestedRef.current.has(viewerSourceId)) return;
+    const sourceId = viewerSourceId;
+    sourceFileRequestedRef.current.add(sourceId);
+    setSourceFileById((prev) =>
+      prev[sourceId] ? prev : { ...prev, [sourceId]: { status: "loading" } },
+    );
+    void fetch(`/api/sources/${encodeURIComponent(sourceId)}/file`)
+      .then(async (res) => {
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          url?: string;
+          tipo?: string;
+          titulo?: string;
+          error?: string;
+        } | null;
+        if (res.status === 404) {
+          // No original file (demo source / text-only fuente): placeholder.
+          setSourceFileById((prev) => ({ ...prev, [sourceId]: { status: "missing" } }));
+          return;
+        }
+        if (!res.ok || !data?.ok || !data.url) {
+          // Allow a retry the next time this source is selected.
+          sourceFileRequestedRef.current.delete(sourceId);
+          setSourceFileById((prev) => ({
+            ...prev,
+            [sourceId]: { status: "error", error: data?.error ?? `HTTP ${res.status}` },
+          }));
+          return;
+        }
+        setSourceFileById((prev) => ({
+          ...prev,
+          [sourceId]: {
+            status: "ok",
+            url: data.url as string,
+            tipo: data.tipo ?? "",
+            titulo: data.titulo ?? "",
+          },
+        }));
+      })
+      .catch((err: unknown) => {
+        sourceFileRequestedRef.current.delete(sourceId);
+        setSourceFileById((prev) => ({
+          ...prev,
+          [sourceId]: {
+            status: "error",
+            error: err instanceof Error ? err.message : "network error",
+          },
+        }));
+      });
+  }, [viewerSourceId]);
 
   // Selection change (row/tab/backlink click, subject switch) closes the
   // context menu / confirm popover. Render-adjust pattern (React docs):
@@ -1588,6 +1666,31 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                       {savedMsg && <span className="text-xs text-emerald-600">{t.saved}</span>}
                     </div>
                   </>
+                ) : selectedFile?.status === "ok" ? (
+                  selected.kind === "pdf" ? (
+                    <iframe
+                      src={selectedFile.url}
+                      title={selected.title}
+                      className="h-[70vh] w-full rounded border"
+                    />
+                  ) : (
+                    /* eslint-disable-next-line @next/next/no-img-element -- signed Supabase URL; next/image is not configured for it */
+                    <img
+                      src={selectedFile.url}
+                      alt={selected.title}
+                      className="max-h-[70vh] w-auto rounded border"
+                    />
+                  )
+                ) : selectedFile?.status === "error" ? (
+                  <div
+                    role="alert"
+                    className="rounded-sm border border-red-300 bg-red-50 p-2 text-xs text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200"
+                  >
+                    <p>{selectedFile.error}</p>
+                    <p className="mt-1 opacity-80">{SOURCE_FILE_ERROR_NOTE[locale]}</p>
+                  </div>
+                ) : selectedFile?.status === "loading" ? (
+                  <p className="text-[13px] text-zinc-500">{t.loading}</p>
                 ) : (
                   <p className="rounded-sm border border-dashed border-zinc-300 p-4 text-[13px] text-zinc-500 dark:border-zinc-700">
                     {selected.title} — {kindLabel(selected.kind)}

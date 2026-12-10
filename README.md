@@ -101,3 +101,25 @@ then, deploy manually with `vercel` or link the project from the Vercel dashboar
   authenticated user with no subjects sees an empty dashboard.
 - Supabase email confirmation must be off (or handled in the login flow) for
   fresh sign-ups to sign in immediately.
+
+## Demo flow (hackathon)
+
+Prod: https://wanna-learn-alpha.vercel.app — verify anytime with
+`node scripts/smoke.mjs` (no deps, Node ≥ 18).
+
+1. **Sign up** in prod. For an instant session, Supabase email confirmation
+   must be **OFF** (dashboard → Auth → Providers → Email):
+   https://supabase.com/dashboard/project/qrpnqcfurgtvlerqjcuv
+2. **Settings (BYOK):** paste your own OpenRouter key (never commit it or
+   put it in chat) and set exactly:
+   - Base URL: `https://openrouter.ai/api/v1`
+   - Chat model: `openai/gpt-4o-mini`
+   - Vision model: `openai/gpt-4o-mini`
+   - Embedding model: `openai/text-embedding-3-small` (1536 dims)
+3. **Create a subject**, then a **`.md` note** in the Live Preview editor.
+4. **Upload a PDF / exam image** with its topic + tags so chunks are grounded.
+5. **Generate a quiz: 3 MCQ questions.** Budget prudence: ~1 call to test the
+   Settings connection, 1 embedding batch on ingest, 1 generate call — use
+   MCQ only and avoid fill-in-the-blank judging (extra judge calls).
+6. Answer the quiz and open the **error-patterns view** to show which
+   concepts were missed, with sources cited per question.

@@ -24,3 +24,40 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
 }
+
+/* Subtle login entrance/background motion (kept discreet on purpose). */
+@keyframes wl-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes wl-float {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(24px, -18px, 0) scale(1.08);
+  }
+}
+
+.wl-animate-fade-up {
+  animation: wl-fade-up 0.55s ease-out both;
+}
+
+.wl-animate-float {
+  animation: wl-float 11s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wl-animate-fade-up,
+  .wl-animate-float {
+    animation: none;
+  }
+}

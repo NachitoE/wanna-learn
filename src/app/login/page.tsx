@@ -7,7 +7,7 @@ import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 
 const inputClass =
-  "w-full rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900";
+  "w-full rounded-lg border border-zinc-300 bg-white/70 px-3 py-2.5 text-sm shadow-sm transition placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30 dark:border-zinc-700 dark:bg-zinc-900/70";
 
 export default function LoginPage() {
   const { t } = useLocale();
@@ -107,7 +107,18 @@ export default function LoginPage() {
   };
 
   return (
-    <main className="mx-auto flex w-full max-w-sm flex-1 flex-col justify-center px-4 py-10">
+    <main className="relative flex flex-1 items-center justify-center overflow-hidden px-4 py-10">
+      <div aria-hidden className="pointer-events-none absolute inset-0">
+        <div className="wl-animate-float absolute -left-24 top-1/4 h-72 w-72 rounded-full bg-blue-400/20 blur-3xl dark:bg-blue-500/10" />
+        <div
+          className="wl-animate-float absolute -right-24 bottom-1/4 h-80 w-80 rounded-full bg-violet-400/20 blur-3xl dark:bg-violet-500/10"
+          style={{ animationDelay: "-5s" }}
+        />
+      </div>
+      <section className="wl-animate-fade-up relative w-full max-w-sm rounded-2xl border border-zinc-200 bg-white/80 p-7 shadow-xl shadow-zinc-950/5 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/80">
+      <div className="mb-5 flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-violet-600 text-lg font-bold text-white shadow-md">
+        W
+      </div>
       <h1 className="text-2xl font-bold tracking-tight">{t.loginTitle}</h1>
       <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400">{t.loginSubtitle}</p>
 
@@ -170,8 +181,11 @@ export default function LoginPage() {
         <button
           type="submit"
           disabled={pending}
-          className="w-full rounded-md bg-zinc-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+          className="flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-violet-600 px-4 py-2.5 text-sm font-medium text-white shadow-md shadow-blue-600/20 transition hover:scale-[1.01] hover:shadow-lg active:scale-[0.99] disabled:opacity-60 disabled:hover:scale-100"
         >
+          {pending && (
+            <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" aria-hidden />
+          )}
           {mode === "in" ? t.signIn : t.signUp}
         </button>
       </form>
@@ -179,10 +193,11 @@ export default function LoginPage() {
       <button
         type="button"
         onClick={switchMode}
-        className="mt-4 text-sm text-blue-600 hover:underline dark:text-blue-400"
+        className="mt-5 w-full text-center text-sm font-medium text-blue-600 transition hover:text-blue-500 hover:underline dark:text-blue-400"
       >
         {mode === "in" ? t.signUp : t.login}
       </button>
+      </section>
     </main>
   );
 }

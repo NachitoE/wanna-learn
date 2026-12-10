@@ -51,6 +51,10 @@ const EXAM_TAG_PREFIX = "examen/";
  *   lands in the unassigned bucket until then.
  * - to `intento`: tags are kept intact — an attempt belongs to the same
  *   exam group, so existing `examen/*` tags (group membership) survive.
+ * - Media is auto-assigned by file type at upload, never a manual
+ *   destination: moving TO `media` is only allowed from `imagen`/`media`;
+ *   notes (`nota`) can never become media (400), nor can pdf/examen/intento.
+ *
  * When `tipo` is absent, tema/tags behavior is unchanged.
  *
  * Responses:
@@ -146,6 +150,14 @@ export async function PATCH(
       );
     }
     tipo = body.tipo;
+    if (tipo === "media" && fuente.tipo !== "imagen" && fuente.tipo !== "media") {
+      return jsonError(
+        400,
+        fuente.tipo === "nota"
+          ? "Notes cannot be moved to Media."
+          : "Only image or video files can be Media."
+      );
+    }
   }
 
   const currentTags = normalizeTags(fuente.tags ?? []);

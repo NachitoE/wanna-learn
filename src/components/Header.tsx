@@ -1,11 +1,55 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useLocale } from "./LocaleProvider";
 import { LocaleSwitch } from "./LocaleSwitch";
+import { createClient } from "@/lib/supabase/client";
+import { isSupabaseConfigured } from "@/lib/supabase/env";
 
 export function Header() {
   const { t } = useLocale();
+  const router = useRouter();
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+
+    let active = true;
+    const supabase = createClient();
+
+    void supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (active) setUserEmail(data.session?.user?.email ?? null);
+      })
+      .catch(() => {
+        if (active) setUserEmail(null);
+      });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUserEmail(session?.user?.email ?? null);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const handleSignOut = async () => {
+    if (!isSupabaseConfigured) return;
+    try {
+      await createClient().auth.signOut();
+    } catch {
+      // Still refresh below so the UI re-syncs with the server session.
+    }
+    setUserEmail(null);
+    router.refresh();
+  };
 
   return (
     <header className="sticky top-0 z-10 border-b border-zinc-200 bg-white/90 backdrop-blur dark:border-zinc-800 dark:bg-zinc-950/90">
@@ -17,7 +61,24 @@ export function Header() {
         <nav className="ml-auto flex items-center gap-3 text-sm">
           <Link href="/" className="hover:underline">{t.subjects}</Link>
           <Link href="/settings" className="hover:underline">{t.settings}</Link>
-          <Link href="/login" className="hover:underline">{t.login}</Link>
+          {userEmail ? (
+            <>
+              <span className="hidden max-w-40 truncate text-zinc-500 sm:inline" title={userEmail}>
+                {userEmail}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleSignOut();
+                }}
+                className="hover:underline"
+              >
+                {t.signOut}
+              </button>
+            </>
+          ) : (
+            <Link href="/login" className="hover:underline">{t.login}</Link>
+          )}
           <LocaleSwitch />
         </nav>
       </div>

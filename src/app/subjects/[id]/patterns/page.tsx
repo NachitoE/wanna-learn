@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { useLocale } from "@/components/LocaleProvider";
 import { aggregateErrors, type ErrorOrigin } from "@/lib/quiz/patterns";
@@ -29,6 +29,14 @@ function parseRowDate(value: string | Date): Date {
 }
 
 export default function PatternsPage() {
+  return (
+    <Suspense fallback={null}>
+      <PatternsPageInner />
+    </Suspense>
+  );
+}
+
+function PatternsPageInner() {
   const { t, locale } = useLocale();
   const params = useParams<{ id: string }>();
   const materiaId = params.id;

@@ -28,6 +28,64 @@ function parseRowDate(value: string | Date): Date {
   return new Date(value);
 }
 
+// Local bilingual labels for the over-time chart (dictionaries are owned
+// elsewhere; keep this tiny map keyed by locale for new strings only).
+const OVER_TIME_LABELS = {
+  en: {
+    title: "Errors over time",
+    perWeek: "errors per week",
+    showingLast12: "Showing the most recent 12 weeks",
+  },
+  es: {
+    title: "Errores en el tiempo",
+    perWeek: "errores por semana",
+    showingLast12: "Mostrando las últimas 12 semanas",
+  },
+} as const;
+
+interface WeeklyBucket {
+  weekStart: Date;
+  quiz: number;
+  examen: number;
+  total: number;
+}
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_WEEKS_SHOWN = 12;
+
+function mondayOfWeek(date: Date): Date {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const daysSinceMonday = (d.getDay() + 6) % 7;
+  d.setDate(d.getDate() - daysSinceMonday);
+  return d;
+}
+
+// Group error records by local Mon–Sun week starting at `created_at`,
+// split by origin and sorted ascending. Mirrors aggregateErrors: records
+// without a concepto are skipped and any origen other than "examen"
+// counts as quiz, so bucket totals line up with the table below.
+function buildWeeklyBuckets(
+  records: Array<{ concepto?: string | null; origen?: string | null; createdAt: string | Date }>,
+): WeeklyBucket[] {
+  const byWeek = new Map<number, WeeklyBucket>();
+  for (const record of records) {
+    if (!(record.concepto ?? "").trim()) continue;
+    const parsed = parseRowDate(record.createdAt);
+    if (Number.isNaN(parsed.getTime())) continue;
+    const weekStart = mondayOfWeek(parsed);
+    const key = weekStart.getTime();
+    let bucket = byWeek.get(key);
+    if (!bucket) {
+      bucket = { weekStart, quiz: 0, examen: 0, total: 0 };
+      byWeek.set(key, bucket);
+    }
+    if (record.origen === "examen") bucket.examen += 1;
+    else bucket.quiz += 1;
+    bucket.total += 1;
+  }
+  return [...byWeek.values()].sort((a, b) => a.weekStart.getTime() - b.weekStart.getTime());
+}
+
 export default function PatternsPage() {
   return (
     <Suspense fallback={null}>
@@ -43,6 +101,7 @@ function PatternsPageInner() {
   const fmt = new Intl.DateTimeFormat(locale, { dateStyle: "medium" });
 
   const [rows, setRows] = useState<PatternDisplayRow[]>([]);
+  const [weeklyBuckets, setWeeklyBuckets] = useState<WeeklyBucket[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -53,6 +112,7 @@ function PatternsPageInner() {
     function showEmpty() {
       if (cancelled) return;
       setRows([]);
+      setWeeklyBuckets([]);
       setLoading(false);
     }
 
@@ -131,6 +191,15 @@ function PatternsPageInner() {
         );
 
         if (cancelled) return;
+        setWeeklyBuckets(
+          buildWeeklyBuckets(
+            errores.map((errorRow) => ({
+              concepto: errorRow.concepto,
+              origen: errorRow.origen,
+              createdAt: errorRow.created_at,
+            })),
+          ),
+        );
         setRows(
           patterns.map((pattern) => ({
             concept: pattern.concepto,
@@ -159,6 +228,19 @@ function PatternsPageInner() {
 
   const displayRows = rows;
 
+  const overTimeLabels = OVER_TIME_LABELS[locale];
+  const shownBuckets = weeklyBuckets.slice(-MAX_WEEKS_SHOWN);
+  const weeksTruncated = weeklyBuckets.length > MAX_WEEKS_SHOWN;
+  const maxWeekly = shownBuckets.reduce((max, b) => Math.max(max, b.total), 0);
+  const shownHasQuiz = shownBuckets.some((b) => b.quiz > 0);
+  const shownHasExamen = shownBuckets.some((b) => b.examen > 0);
+  const weekDayFmt = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" });
+  const weekFullFmt = new Intl.DateTimeFormat(locale, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+
   return (
     <main className="mx-auto w-full max-w-4xl flex-1 px-4 py-8">
       <h1 className="text-2xl font-bold tracking-tight">{t.patterns}</h1>
@@ -169,6 +251,73 @@ function PatternsPageInner() {
       ) : displayRows.length === 0 ? (
         <p className="mt-6 text-sm text-zinc-500">{t.noPatterns}</p>
       ) : (
+        <>
+          {shownBuckets.length > 0 && (
+            <section
+              aria-label={overTimeLabels.title}
+              className="mt-6 rounded-xl border border-zinc-200 px-4 py-3 dark:border-zinc-800"
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="text-sm font-semibold">{overTimeLabels.title}</h2>
+                <p className="text-xs text-zinc-500">{overTimeLabels.perWeek}</p>
+              </div>
+              {(shownHasQuiz || shownHasExamen) && (
+                <div className="mt-2 flex flex-wrap gap-4 text-xs text-zinc-600 dark:text-zinc-400">
+                  {shownHasQuiz && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-sm bg-sky-500 dark:bg-sky-400" />
+                      {t.quiz}
+                    </span>
+                  )}
+                  {shownHasExamen && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-sm bg-amber-500 dark:bg-amber-400" />
+                      {t.exam}
+                    </span>
+                  )}
+                </div>
+              )}
+              {weeksTruncated && (
+                <p className="mt-1 text-xs text-zinc-500">{overTimeLabels.showingLast12}</p>
+              )}
+              <ul className="mt-3 space-y-2">
+                {shownBuckets.map((bucket) => {
+                  const weekEnd = new Date(bucket.weekStart.getTime() + WEEK_MS - 1);
+                  const rangeLabel = `${weekDayFmt.format(bucket.weekStart)} – ${weekDayFmt.format(weekEnd)}`;
+                  const detail = `${weekFullFmt.format(bucket.weekStart)} – ${weekFullFmt.format(weekEnd)}: ${bucket.total} ${overTimeLabels.perWeek} (${t.quiz}: ${bucket.quiz}, ${t.exam}: ${bucket.examen})`;
+                  const totalPct = maxWeekly > 0 ? (bucket.total / maxWeekly) * 100 : 0;
+                  const quizPct = bucket.total > 0 ? (bucket.quiz / bucket.total) * 100 : 0;
+                  return (
+                    <li
+                      key={bucket.weekStart.toISOString()}
+                      className="grid grid-cols-[7.5rem_1fr_2.5rem] items-center gap-3 sm:grid-cols-[10rem_1fr_2.5rem]"
+                    >
+                      <span className="text-xs text-zinc-600 dark:text-zinc-400">{rangeLabel}</span>
+                      <span className="block h-4 overflow-hidden rounded bg-zinc-100 dark:bg-zinc-800">
+                        <span
+                          role="img"
+                          aria-label={detail}
+                          title={detail}
+                          className="flex h-full"
+                          style={{ width: `${totalPct}%` }}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="h-full bg-sky-500 dark:bg-sky-400"
+                            style={{ width: `${quizPct}%` }}
+                          />
+                          {bucket.examen > 0 && (
+                            <span aria-hidden="true" className="h-full flex-1 bg-amber-500 dark:bg-amber-400" />
+                          )}
+                        </span>
+                      </span>
+                      <span className="text-right text-xs font-medium">{bucket.total}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
         <div className="mt-6 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
           <table className="w-full text-left text-sm">
             <thead className="bg-zinc-50 text-xs uppercase text-zinc-500 dark:bg-zinc-900">
@@ -197,6 +346,7 @@ function PatternsPageInner() {
             </tbody>
           </table>
         </div>
+        </>
       )}
     </main>
   );

@@ -157,6 +157,20 @@ function applySourceMeta(
   });
 }
 
+function applySourceRemoved(list: Subject[], subjectId: string, sourceId: string): Subject[] {
+  return list.map((subject) =>
+    subject.id !== subjectId
+      ? subject
+      : {
+          ...subject,
+          topics: subject.topics.map((topic) => {
+            if (!topic.sources.some((s) => s.id === sourceId)) return topic;
+            return { ...topic, sources: topic.sources.filter((s) => s.id !== sourceId) };
+          }),
+        },
+  );
+}
+
 function applySourceBody(list: Subject[], subjectId: string, sourceId: string, body: string): Subject[] {
   return list.map((subject) =>
     subject.id !== subjectId
@@ -593,6 +607,41 @@ export async function updateSourceMeta(
   );
 }
 
+/** Delete a source (`fuentes` row).
+ *  Remote mode (signed in, `remoteSubjects` loaded): `DELETE
+ *  /api/sources/{id}` first; only after an ok response is the source
+ *  removed from `remoteSubjects` locally and `refreshSubjects()` re-reads
+ *  the server state (so a failed request never hides the file; the caller
+ *  shows a brief pending state meanwhile). On failure (401/404/500
+ *  `{ ok:false, error }`) throws `Error(server message)` for the UI.
+ *  Local mode (anonymous/unconfigured): removes the source from the
+ *  localStorage snapshot and persists it — no API call. */
+export async function deleteSource(subjectId: string, sourceId: string): Promise<void> {
+  if (remoteSubjects !== null && isSupabaseConfigured) {
+    let data: { ok?: boolean; error?: string } = {};
+    let res: Response;
+    try {
+      res = await fetch(`/api/sources/${sourceId}`, { method: "DELETE" });
+    } catch {
+      throw new Error("Delete failed. Please try again.");
+    }
+    try {
+      data = (await res.json()) as typeof data;
+    } catch {
+      // Non-JSON body: the status check below still applies.
+    }
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error ?? `Delete failed (status ${res.status}).`);
+    }
+    remoteSubjects = applySourceRemoved(remoteSubjects, subjectId, sourceId);
+    notifyListeners();
+    await refreshSubjects();
+    return;
+  }
+
+  persistLocal(applySourceRemoved(getSnapshot(), subjectId, sourceId));
+}
+
 /**
  * Subjects store: localStorage when anonymous/unconfigured, Supabase
  * (materias + temas ordered by `orden` + fuentes) when a session exists.
@@ -723,6 +772,7 @@ export function useSubjects() {
     createTopic,
     createSourceNote,
     updateSourceMeta,
+    deleteSource,
     /** True while the first remote load for a signed-in user is pending. */
     loading: isSupabaseConfigured && !remoteSettledNow,
   };

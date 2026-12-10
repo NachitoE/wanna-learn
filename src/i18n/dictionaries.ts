@@ -148,6 +148,11 @@ export const en = {
   tagsFromNote: "from note",
   filterByTag: "Filtering by tag",
   clearFilter: "Clear filter",
+  delete: "Delete",
+  deleting: "Deleting…",
+  deleteConfirm: "Delete this file? This cannot be undone.",
+  deleteFailed: "Delete failed. Please try again.",
+  sourceActions: "File actions",
 } as const;
 
 export type Dictionary = { [K in keyof typeof en]: string };
@@ -303,6 +308,11 @@ export const es: Record<keyof typeof en, string> = {
   tagsFromNote: "desde la nota",
   filterByTag: "Filtrando por tag",
   clearFilter: "Limpiar filtro",
+  delete: "Borrar",
+  deleting: "Borrando…",
+  deleteConfirm: "¿Borrar este archivo? Esta acción no se puede deshacer.",
+  deleteFailed: "No se pudo borrar. Probá de nuevo.",
+  sourceActions: "Acciones del archivo",
 };
 
 export const dictionaries: Record<Locale, Dictionary> = { en, es };

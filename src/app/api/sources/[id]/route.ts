@@ -133,3 +133,69 @@ export async function PATCH(
     tags: nextTags,
   });
 }
+
+/**
+ * DELETE /api/sources/[id]
+ *
+ * Deletes the fuente's row (RLS: own rows only). The DB cascades remove
+ * dependent rows (`chunks`, `nota_links`, `exam_analyses`). The original
+ * file in the `fuentes` Storage bucket is cleaned up best-effort after the
+ * row is gone: a Storage failure only logs a server-side warning and the
+ * response still succeeds, with `storageRemoved: false` added.
+ *
+ * Responses:
+ * - 200 `{ ok, id }` (`storageRemoved: false` only if Storage cleanup failed)
+ * - 401 `{ ok:false, error }` unauthenticated, 404 fuente not found/not owned
+ * - 500 `{ ok:false, error }` load/delete failure
+ */
+export async function DELETE(
+  _request: Request,
+  ctx: { params: Promise<{ id: string }> }
+) {
+  const { id } = await ctx.params;
+
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return jsonError(401, "unauthorized");
+
+  const { data: fuente, error: loadError } = await supabase
+    .from("fuentes")
+    .select("id,storage_path")
+    .eq("id", id)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (loadError) return jsonError(500, loadError.message);
+  if (!fuente) return jsonError(404, "fuente not found");
+
+  const { error: deleteError } = await supabase
+    .from("fuentes")
+    .delete()
+    .eq("id", fuente.id)
+    .eq("user_id", user.id);
+  if (deleteError) return jsonError(500, deleteError.message);
+
+  let storageFailed = false;
+  if (fuente.storage_path) {
+    try {
+      const { error: storageError } = await supabase.storage
+        .from("fuentes")
+        .remove([fuente.storage_path]);
+      if (storageError) throw storageError;
+    } catch (storageError) {
+      storageFailed = true;
+      console.warn(
+        `[sources DELETE] Storage cleanup failed for fuente ${fuente.id} ` +
+          `path=${fuente.storage_path}:`,
+        storageError
+      );
+    }
+  }
+
+  return NextResponse.json({
+    ok: true,
+    id: fuente.id,
+    ...(storageFailed ? { storageRemoved: false } : {}),
+  });
+}

@@ -29,6 +29,24 @@ const KIND_KEYS: Record<SourceKind, "sourceNote" | "sourcePdf" | "sourceImage" |
 
 type QuizTypeKey = "mcq" | "vf" | "fill";
 
+/** Explorer source-row context menu / delete-confirm popover (fixed-position). */
+type CtxMenuState = { sourceId: string; x: number; y: number };
+type ConfirmDeleteState = { sourceId: string; title: string; x: number; y: number };
+
+const CTX_MENU_W = 176;
+const CTX_MENU_H = 84;
+const CONFIRM_W = 264;
+const CONFIRM_H = 188;
+
+/** Clamp a fixed-position popover origin so it stays inside the viewport. */
+function clampMenuPos(x: number, y: number, w: number, h: number): { x: number; y: number } {
+  if (typeof window === "undefined") return { x, y };
+  return {
+    x: Math.max(8, Math.min(x, window.innerWidth - w - 8)),
+    y: Math.max(8, Math.min(y, window.innerHeight - h - 8)),
+  };
+}
+
 const RIBBON_BTN =
   "flex h-9 w-9 shrink-0 items-center justify-center rounded-sm text-zinc-500 transition-colors hover:bg-zinc-200 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100";
 const RIBBON_BTN_ACTIVE =
@@ -98,6 +116,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     createTopic,
     createSourceNote,
     updateSourceMeta,
+    deleteSource,
     refreshSubjects,
   } = useSubjects();
   const subject = subjects.find((s) => s.id === subjectId) ?? subjects[0];
@@ -163,6 +182,15 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   const [remoteFailed, setRemoteFailed] = useState<
     Record<string, { titulo: string; error: string | null; materiaId: string | null }>
   >({});
+  // Explorer row context menu (right-click / "···" button) + delete confirm.
+  const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteState | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [prevSelectedIdForMenu, setPrevSelectedIdForMenu] = useState<string | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const confirmRef = useRef<HTMLDivElement | null>(null);
+  const sourceRowRefs = useRef(new Map<string, HTMLButtonElement>());
 
   useEffect(() => {
     if (!isSupabaseConfigured) return;
@@ -233,6 +261,19 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   );
   const selected = allSources.find((s) => s.id === (selectedId ?? firstSource?.id));
 
+  // Selection change (row/tab/backlink click, subject switch) closes the
+  // context menu / confirm popover. Render-adjust pattern (React docs):
+  // resetting state during render re-renders before commit, no effect needed.
+  const selectedIdForMenu = selected?.id ?? null;
+  if (selectedIdForMenu !== prevSelectedIdForMenu) {
+    setPrevSelectedIdForMenu(selectedIdForMenu);
+    if (ctxMenu || confirmDelete) {
+      setCtxMenu(null);
+      setConfirmDelete(null);
+      setDeleteError(null);
+    }
+  }
+
   // Failed ingestion: store `error` state is primary; the /failed endpoint
   // map is only a fallback for ids the store snapshot missed.
   const isFailedSource = (s: Source): boolean =>
@@ -285,6 +326,57 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
       setMetaSaved(false);
     }
   }, [selected]);
+
+  // Context-menu lifecycle: focus the first item on open; Cancel on confirm.
+  useEffect(() => {
+    if (!ctxMenu) return;
+    ctxMenuRef.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+  }, [ctxMenu]);
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    confirmRef.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+  }, [confirmDelete]);
+
+  const ctxOpenId = confirmDelete?.sourceId ?? ctxMenu?.sourceId ?? null;
+  useEffect(() => {
+    if (!ctxMenu && !confirmDelete) return;
+    const focusId = ctxOpenId;
+    const close = (returnFocus: boolean) => {
+      setCtxMenu(null);
+      setConfirmDelete(null);
+      setDeleteError(null);
+      if (returnFocus && focusId) {
+        sourceRowRefs.current.get(focusId)?.focus({ preventScroll: true });
+      }
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (ctxMenuRef.current?.contains(target) || confirmRef.current?.contains(target)) return;
+      // Clicking the "···" trigger of the already-open row toggles it closed
+      // via its onClick — don't close here first (that would reopen it).
+      const trigger = (e.target as HTMLElement | null)?.closest?.("[data-ctx-trigger]");
+      if (trigger && trigger.getAttribute("data-ctx-trigger") === focusId) return;
+      close(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close(true);
+    };
+    const onScrollOrResize = () => close(false);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onScrollOrResize);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
+    };
+    // ctxOpenId derives from ctxMenu/confirmDelete; re-subscribe per target.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ctxMenu, confirmDelete]);
 
   // Debounced inline-tag sync (remote notes): ~800ms after typing settles,
   // newly appeared body `#tags` are PATCHed to the DB (union with
@@ -404,6 +496,97 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
       const next = remaining[index] ?? remaining[index - 1] ?? remaining[0];
       if (next) setSelectedId(next);
     }
+  };
+
+  // --- Explorer row context menu (right-click + "···" button) ---
+  const openCtxMenuAt = (sourceId: string, clientX: number, clientY: number) => {
+    const pos = clampMenuPos(clientX, clientY, CTX_MENU_W, CTX_MENU_H);
+    setDeleteError(null);
+    setConfirmDelete(null);
+    setCtxMenu({ sourceId, x: pos.x, y: pos.y });
+  };
+
+  const openCtxMenuFromButton = (sourceId: string, el: HTMLElement) => {
+    const rect = el.getBoundingClientRect();
+    const pos = clampMenuPos(rect.right - CTX_MENU_W, rect.bottom + 4, CTX_MENU_W, CTX_MENU_H);
+    setDeleteError(null);
+    setConfirmDelete(null);
+    setCtxMenu({ sourceId, x: pos.x, y: pos.y });
+  };
+
+  const closeCtxMenu = (focusRow: boolean) => {
+    const id = confirmDelete?.sourceId ?? ctxMenu?.sourceId;
+    setCtxMenu(null);
+    setConfirmDelete(null);
+    setDeleteError(null);
+    if (focusRow && id) sourceRowRefs.current.get(id)?.focus({ preventScroll: true });
+  };
+
+  const openDeleteConfirm = () => {
+    if (!ctxMenu) return;
+    const src = sourceById.get(ctxMenu.sourceId);
+    if (!src) return;
+    const pos = clampMenuPos(ctxMenu.x, ctxMenu.y, CONFIRM_W, CONFIRM_H);
+    setDeleteError(null);
+    setCtxMenu(null);
+    setConfirmDelete({ sourceId: src.id, title: src.title, x: pos.x, y: pos.y });
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDelete || deletingId) return;
+    const id = confirmDelete.sourceId;
+    setDeletingId(id);
+    setDeleteError(null);
+    try {
+      // Remote: DELETE + store refresh; local: localStorage persist. The
+      // explorer re-renders from the store in both modes.
+      await deleteSource(subject.id, id);
+    } catch (err) {
+      // Keep the popover open with the server message.
+      setDeleteError(err instanceof Error && err.message ? err.message : t.deleteFailed);
+      setDeletingId(null);
+      return;
+    }
+    setDeletingId(null);
+    setConfirmDelete(null);
+    setCtxMenu(null);
+    setDeleteError(null);
+    // Close the deleted tab (mirrors closeTab, using the pre-delete
+    // displayedTabIds snapshot) and fall back to the next/first source.
+    const wasSelected = selected?.id === id;
+    if (displayedTabIds.includes(id)) {
+      const remaining = displayedTabIds.filter((tabId) => tabId !== id);
+      setOpenTabIds(remaining);
+      if (wasSelected) {
+        const index = displayedTabIds.indexOf(id);
+        const next = remaining[index] ?? remaining[index - 1] ?? remaining[0];
+        const fallback = next ?? allSources.find((s) => s.id !== id)?.id ?? null;
+        setSelectedId(fallback);
+        if (fallback !== id) {
+          draftSourceIdRef.current = null;
+          metaSourceIdRef.current = null;
+          if (!fallback) setDraft(null);
+        }
+      }
+    } else if (wasSelected) {
+      const fallback = allSources.find((s) => s.id !== id)?.id ?? null;
+      setSelectedId(fallback);
+      draftSourceIdRef.current = null;
+      metaSourceIdRef.current = null;
+      if (!fallback) setDraft(null);
+    }
+    setSelectedSources((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    setRemoteFailed((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   };
 
   const toggleTopic = (id: string) => {
@@ -994,16 +1177,35 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                         const failed = isFailedSource(source);
                         const failedError = failed ? failedErrorFor(source) : null;
                         return (
-                          <li key={source.id} className="py-px">
-                            <button
-                              type="button"
-                              onClick={() => openSource(source.id)}
-                              title={failed ? failedError ?? t.errorStatus : source.title}
-                              className={`flex w-full items-center gap-1.5 rounded-sm px-1.5 py-1 text-left text-[13px] leading-5 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
+                          <li
+                            key={source.id}
+                            className="py-px"
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              openCtxMenuAt(source.id, e.clientX, e.clientY);
+                            }}
+                          >
+                            <div
+                              className={`flex w-full items-center gap-0.5 rounded-sm px-1.5 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
                                 selected?.id === source.id
                                   ? "bg-blue-600/10 font-medium text-blue-700 dark:bg-blue-400/10 dark:text-blue-300"
                                   : "text-zinc-700 dark:text-zinc-300"
                               }`}
+                            >
+                            <button
+                              type="button"
+                              ref={(el) => {
+                                if (el) sourceRowRefs.current.set(source.id, el);
+                                else sourceRowRefs.current.delete(source.id);
+                              }}
+                              data-source-row={source.id}
+                              onClick={() => openSource(source.id)}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                openCtxMenuAt(source.id, e.clientX, e.clientY);
+                              }}
+                              title={failed ? failedError ?? t.errorStatus : source.title}
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[13px] leading-5"
                             >
                               <span
                                 aria-hidden="true"
@@ -1043,6 +1245,36 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                                 )}
                               </span>
                             </button>
+                            <button
+                              type="button"
+                              data-ctx-trigger={source.id}
+                              aria-haspopup="menu"
+                              aria-expanded={
+                                ctxMenu?.sourceId === source.id ||
+                                confirmDelete?.sourceId === source.id
+                              }
+                              aria-label={`${t.sourceActions}: ${source.title}`}
+                              title={`${t.sourceActions}: ${source.title}`}
+                              onClick={(e) => {
+                                if (
+                                  ctxMenu?.sourceId === source.id &&
+                                  !confirmDelete
+                                ) {
+                                  closeCtxMenu(false);
+                                } else {
+                                  openCtxMenuFromButton(source.id, e.currentTarget);
+                                }
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                openCtxMenuFromButton(source.id, e.currentTarget);
+                              }}
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-[13px] leading-none text-zinc-500 opacity-60 transition-opacity hover:bg-zinc-200 hover:text-zinc-900 hover:opacity-100 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                            >
+                              ···
+                            </button>
+                            </div>
                             {tags.length > 0 && (
                               <div className="flex flex-wrap gap-1 px-1.5 pb-0.5 pt-px">
                                 {tags.map((tag) => (
@@ -1612,6 +1844,98 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
           {savedMsg && <span className="text-emerald-600">{t.saved}</span>}
         </span>
       </footer>
+
+      {/* Explorer row context menu (right-click or "···" button) */}
+      {ctxMenu && !confirmDelete && (
+        <div
+          ref={ctxMenuRef}
+          role="menu"
+          aria-label={t.sourceActions}
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onContextMenu={(e) => e.preventDefault()}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+            const items = Array.from(
+              e.currentTarget.querySelectorAll<HTMLElement>("[role='menuitem']"),
+            );
+            if (items.length === 0) return;
+            e.preventDefault();
+            const idx = items.indexOf(document.activeElement as HTMLElement);
+            const next =
+              e.key === "ArrowDown"
+                ? items[(idx + 1) % items.length]
+                : items[(idx - 1 + items.length) % items.length];
+            next?.focus({ preventScroll: true });
+          }}
+          className="fixed z-50 w-[176px] rounded-sm border border-zinc-200 bg-white p-1 shadow-lg dark:border-zinc-800 dark:bg-zinc-900"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const id = ctxMenu.sourceId;
+              closeCtxMenu(false);
+              openSource(id);
+            }}
+            className="block w-full rounded-sm px-2 py-1.5 text-left text-[13px] text-zinc-700 hover:bg-zinc-100 focus-visible:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:focus-visible:bg-zinc-800"
+          >
+            {t.openWorkspace}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={openDeleteConfirm}
+            className="block w-full rounded-sm px-2 py-1.5 text-left text-[13px] text-red-600 hover:bg-red-50 focus-visible:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60 dark:focus-visible:bg-red-950/60"
+          >
+            {t.delete}
+          </button>
+        </div>
+      )}
+
+      {/* Delete confirmation popover (anchored near the context menu) */}
+      {confirmDelete && (
+        <div
+          ref={confirmRef}
+          role="dialog"
+          aria-label={t.deleteConfirm}
+          style={{ left: confirmDelete.x, top: confirmDelete.y }}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-50 w-[264px] rounded-sm border border-zinc-200 bg-white p-3 shadow-lg dark:border-zinc-800 dark:bg-zinc-900"
+        >
+          <p className="truncate text-[13px] font-medium" title={confirmDelete.title}>
+            {confirmDelete.title}
+          </p>
+          <p className="mt-1 text-[13px] text-zinc-600 dark:text-zinc-300">
+            {t.deleteConfirm}
+          </p>
+          {deleteError && (
+            <p
+              role="alert"
+              className="mt-2 text-[12px] text-red-600 dark:text-red-400"
+            >
+              {deleteError}
+            </p>
+          )}
+          <div className="mt-3 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => closeCtxMenu(true)}
+              disabled={deletingId !== null}
+              className="rounded-sm border border-zinc-300 px-3 py-1.5 text-[13px] font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            >
+              {t.cancel}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleConfirmDelete()}
+              disabled={deletingId !== null}
+              className="rounded-sm bg-red-600 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-red-500 disabled:opacity-50 dark:bg-red-500 dark:hover:bg-red-400"
+            >
+              {deletingId === confirmDelete.sourceId ? t.deleting : t.delete}
+            </button>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

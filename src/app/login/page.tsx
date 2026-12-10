@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useLocale } from "@/components/LocaleProvider";
 import { createClient } from "@/lib/supabase/client";
@@ -10,7 +10,7 @@ const inputClass =
   "w-full rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900";
 
 export default function LoginPage() {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const router = useRouter();
   const [mode, setMode] = useState<"in" | "up">("in");
   const [email, setEmail] = useState("");
@@ -18,11 +18,38 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [needsConfirmation, setNeedsConfirmation] = useState(false);
+
+  // Coming back from the Supabase confirmation email lands here with a
+  // session in the URL: enter the app instead of showing the form again.
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    const supabase = createClient();
+    supabase.auth.getSession().then(({ data }) => {
+      if (data.session) {
+        router.replace("/");
+        router.refresh();
+      }
+    });
+  }, [router]);
+
+  const resendConfirmation = async () => {
+    if (!email) return;
+    const supabase = createClient();
+    const { error: resendError } = await supabase.auth.resend({
+      type: "signup",
+      email,
+      options: { emailRedirectTo: `${window.location.origin}/login` },
+    });
+    if (resendError) setError(resendError.message);
+    else setNotice(t.checkEmail);
+  };
 
   const switchMode = () => {
     setMode(mode === "in" ? "up" : "in");
     setError(null);
     setNotice(null);
+    setNeedsConfirmation(false);
   };
 
   const handleSubmit = async (event: React.FormEvent) => {
@@ -45,6 +72,9 @@ export default function LoginPage() {
           password,
         });
         if (signInError) {
+          if (signInError.message.toLowerCase().includes("not confirmed")) {
+            setNeedsConfirmation(true);
+          }
           setError(signInError.message);
           return;
         }
@@ -52,6 +82,7 @@ export default function LoginPage() {
         const { data, error: signUpError } = await supabase.auth.signUp({
           email,
           password,
+          options: { emailRedirectTo: `${window.location.origin}/login` },
         });
         if (signUpError) {
           setError(signUpError.message);
@@ -59,6 +90,7 @@ export default function LoginPage() {
         }
         // Email confirmation pending: no session yet, do not enter the app.
         if (!data.session) {
+          setNeedsConfirmation(true);
           setNotice(t.checkEmail);
           return;
         }
@@ -121,6 +153,16 @@ export default function LoginPage() {
         )}
         {notice && (
           <p className="text-sm text-emerald-600 dark:text-emerald-400">{notice}</p>
+        )}
+
+        {needsConfirmation && (
+          <button
+            type="button"
+            onClick={() => void resendConfirmation()}
+            className="text-sm font-medium text-blue-600 hover:underline dark:text-blue-400"
+          >
+            {locale === "es" ? "Reenviar correo de confirmación" : "Resend confirmation email"}
+          </button>
         )}
 
         <button

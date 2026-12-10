@@ -1,14 +1,45 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useLocale } from "@/components/LocaleProvider";
 import { useSubjects } from "@/lib/store";
+import { createClient } from "@/lib/supabase/client";
+import { isSupabaseConfigured } from "@/lib/supabase/env";
+
+const WS_FLAG = "wl-root-workspace-redirected";
 
 export default function HomePage() {
   const { t } = useLocale();
+  const router = useRouter();
   const { subjects, addSubject } = useSubjects();
   const [name, setName] = useState("");
+  const [authChecked, setAuthChecked] = useState(!isSupabaseConfigured);
+
+  // No session + Supabase configured -> login (no demo data shown).
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    createClient()
+      .auth.getSession()
+      .then(({ data }) => {
+        if (!data.session) router.replace("/login");
+        else setAuthChecked(true);
+      });
+  }, [router]);
+
+  // First landing after login goes straight into the Obsidian-style
+  // workspace of the first subject; later visits to "/" show the dashboard.
+  useEffect(() => {
+    if (!authChecked || subjects.length === 0) return;
+    if (window.sessionStorage.getItem(WS_FLAG)) return;
+    window.sessionStorage.setItem(WS_FLAG, "1");
+    router.replace(`/subjects/${subjects[0].id}`);
+  }, [authChecked, subjects, router]);
+
+  if (isSupabaseConfigured && !authChecked) {
+    return <main className="flex flex-1 items-center justify-center text-sm text-zinc-500">…</main>;
+  }
 
   const onCreate = (event: React.FormEvent) => {
     event.preventDefault();
@@ -70,7 +101,6 @@ export default function HomePage() {
         </div>
       )}
 
-      <p className="mt-10 text-xs text-zinc-400">{t.demoNote}</p>
     </main>
   );
 }

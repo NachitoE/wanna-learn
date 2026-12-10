@@ -624,8 +624,8 @@ export async function generateQuiz(
         { role: "user", content: user },
       ],
       model
-        ? { model, temperature: 0.2, maxTokens: 4096 }
-        : { temperature: 0.2, maxTokens: 4096 }
+        ? { model, temperature: 0.2, maxTokens: 4096, timeoutMs: 45000 }
+        : { temperature: 0.2, maxTokens: 4096, timeoutMs: 45000 }
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

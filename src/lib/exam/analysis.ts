@@ -24,7 +24,12 @@ import type { Json } from "../supabase/types";
 export interface ExamAnalysisAiClient {
   chatJson<T = unknown>(
     messages: ChatMessage[],
-    opts?: { temperature?: number; model?: string }
+    opts?: {
+      temperature?: number;
+      model?: string;
+      maxTokens?: number;
+      timeoutMs?: number;
+    }
   ): Promise<T>;
 }
 
@@ -225,7 +230,7 @@ export async function analyzeExamText(
       { role: "system", content: system },
       { role: "user", content: user },
     ],
-    { temperature: 0 }
+    { temperature: 0, maxTokens: 2048, timeoutMs: 45000 }
   );
 
   return validateExamItems(raw);

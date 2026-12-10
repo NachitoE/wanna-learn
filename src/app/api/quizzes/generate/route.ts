@@ -12,6 +12,8 @@ import {
 import type { Locale } from "@/lib/ai/types";
 import { createClient } from "@/lib/supabase/server";
 
+export const maxDuration = 60;
+
 function jsonError(status: number, error: string) {
   return NextResponse.json({ ok: false, error }, { status });
 }

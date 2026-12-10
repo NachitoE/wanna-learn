@@ -35,15 +35,24 @@ const EXT_BY_MIME: Record<SniffedMime, string> = {
   "video/webm": ".webm",
 };
 
-const UPLOAD_KINDS: IngestKind[] = ["pdf", "imagen", "examen"];
+const UPLOAD_KINDS: Array<IngestKind | "intento"> = [
+  "pdf",
+  "imagen",
+  "examen",
+  "intento",
+];
 
 /**
- * Upload kind: the pipeline kinds plus `media`.
+ * Upload kind: the pipeline kinds plus `media` and `intento`.
  * `media` (MP4/WebM video, GIF) has no extractable text, so it is handled
  * entirely in this route and never reaches `ingestUploadedSource` (whose
  * `IngestKind` typing therefore stays unchanged).
+ * `intento` (a student's attempt at an exam; `examen` stays the exam paper
+ * itself / consigna) is a stored `fuentes.tipo`: explicit `kind=intento`
+ * always wins for image/PDF mimes and then follows the exact `examen`
+ * text-extraction + chunk/embed path. It is never auto-detected.
  */
-type UploadKind = IngestKind | "media";
+type UploadKind = IngestKind | "media" | "intento";
 
 function jsonError(
   status: number,
@@ -82,14 +91,17 @@ function looksLikeExam(text: string): boolean {
  * Fields: `file` (required, PDF, PNG/JPEG/WebP/GIF image or MP4/WebM video),
  * `materiaId`
  * (required), `temaId?`, `tags?` (comma-separated and/or repeated `tags`
- * fields), `kind?` (`pdf`/`imagen`/`examen`; auto-detected
- * from the sniffed mime + filename otherwise), `title?`.
+ * fields), `kind?` (`pdf`/`imagen`/`examen`/`intento`; auto-detected
+ * from the sniffed mime + filename otherwise — auto-detection never
+ * produces `intento`), `title?`.
  *
  * Flow: auth → size/mime validation → insert `fuentes` row
  * (`procesando`) → upload original to the `fuentes` Storage bucket →
  * extract text (PDF: `unpdf`; image: BYOK vision OCR) → chunk + embed.
  * `media` uploads (video/GIF) skip extraction/chunking: after the Storage
  * upload the row is marked `lista` directly (see below).
+ * `intento` uploads follow the `examen` extraction/chunk/embed path
+ * unchanged, but the stored `tipo` is `intento` (see kind mapping below).
  *
  * Responses:
  * - 201 `{ ok, fuenteId, chunkCount, extractedPreview, tipo }`
@@ -211,33 +223,46 @@ export async function POST(request: Request) {
 
   // kind?: explicit value wins when compatible with the mime; otherwise
   // auto-detect (examen hint in filename/title → examen, SPEC §6/§10).
+  // Auto-detection NEVER produces `intento` (a student's attempt is only
+  // registered when the caller says so explicitly).
   const examHint = looksLikeExam(`${filename} ${titulo}`);
   const explicitKind =
     typeof kindRaw === "string" && (UPLOAD_KINDS as string[]).includes(kindRaw)
-      ? (kindRaw as IngestKind)
+      ? (kindRaw as IngestKind | "intento")
       : null;
-  // Media mimes (video/GIF) → `media`, with one examen exception: a GIF is
-  // `examen` only when kind=examen was given explicitly AND the filename/
-  // title carries an exam hint. Videos are never examen. Static images and
-  // PDFs keep the pre-existing examen precedence (explicit examen, else hint).
-  const isMediaMime = isVideo || isGif;
-  const kind: UploadKind = isMediaMime
-    ? isGif && explicitKind === "examen" && examHint
-      ? "examen"
-      : "media"
-    : explicitKind === "pdf" && isPdf
-      ? "pdf"
-      : explicitKind === "imagen" && !isPdf
-        ? "imagen"
-        : explicitKind === "examen"
+  // Kind mapping (mime sniffing always wins over the declared file fields):
+  // - video (MP4/WebM) → `media`, ALWAYS: video is never `examen`/`intento`,
+  //   even when given explicitly (media precedence unchanged).
+  // - GIF → `media`, with two explicit exceptions: `intento` always wins
+  //   for images (incl. GIF) and follows the examen OCR path below; `examen`
+  //   only when kind=examen was explicit AND filename/title has an exam hint.
+  // - PDF / static image (PNG/JPEG/WebP): explicit `intento` always wins
+  //   (never auto `pdf`/`imagen`/`examen`/`media`); else explicit
+  //   `pdf`/`imagen`/`examen` when mime-compatible; else auto-detect by
+  //   exam hint (→ `examen`) or mime (→ `pdf`/`imagen`).
+  const kind: UploadKind = isVideo
+    ? "media"
+    : isGif
+      ? explicitKind === "intento"
+        ? "intento"
+        : explicitKind === "examen" && examHint
           ? "examen"
-          : isPdf
-            ? examHint
+          : "media"
+      : explicitKind === "intento"
+        ? "intento"
+        : explicitKind === "pdf" && isPdf
+          ? "pdf"
+          : explicitKind === "imagen" && !isPdf
+            ? "imagen"
+            : explicitKind === "examen"
               ? "examen"
-              : "pdf"
-            : examHint
-              ? "examen"
-              : "imagen";
+              : isPdf
+                ? examHint
+                  ? "examen"
+                  : "pdf"
+                : examHint
+                  ? "examen"
+                  : "imagen";
 
   const fuenteId = crypto.randomUUID();
   const storagePath = `${user.id}/${materiaId}/fuentes/${fuenteId}/${filename}`;
@@ -372,6 +397,13 @@ export async function POST(request: Request) {
     return jsonError(503, message, { fuenteId });
   }
 
+  // `intento` shares the `examen` chunk/embed tail unchanged: the pipeline
+  // is out of scope here and its `IngestKind` has no `intento` yet
+  // (chunkEmbedFuente only special-cases `nota`), so map intento → examen
+  // for this call only. The pipeline never rewrites `fuentes.tipo`, so the
+  // row inserted above keeps its stored tipo `intento`.
+  const pipelineKind: IngestKind = kind === "intento" ? "examen" : kind;
+
   try {
     const result = await ingestUploadedSource(supabase, stored.client, {
       fuenteId,
@@ -379,7 +411,7 @@ export async function POST(request: Request) {
       materiaId,
       temaId,
       tags,
-      kind,
+      kind: pipelineKind,
       md: extracted,
       modeloEmbedding: stored.row.modelo_embedding,
     });

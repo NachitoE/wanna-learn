@@ -17,8 +17,15 @@ interface FuenteWithTags {
   tags?: string[] | null;
 }
 
-/** DB check set for `fuentes.tipo` (migrations 000000 + 000007 media). */
-const VALID_TIPOS = new Set(["nota", "pdf", "imagen", "examen", "media"]);
+/** DB check set for `fuentes.tipo` (migrations 000000 + 000007 media + 000008 intento). */
+const VALID_TIPOS = new Set([
+  "nota",
+  "pdf",
+  "imagen",
+  "examen",
+  "media",
+  "intento",
+]);
 const EXAM_TAG_PREFIX = "examen/";
 
 /**
@@ -26,19 +33,25 @@ const EXAM_TAG_PREFIX = "examen/";
  * Body: { temaId?: string | null, tags?: string[], tipo?: string }
  *
  * Reassigns the fuente's tema, Obsidian-style tags and/or DB `tipo`
- * (`nota|pdf|imagen|examen|media`; anything else is a plain 400).
- * `null` temaId clears the assignment; a provided temaId must belong to
- * the same materia (and user) as the fuente, otherwise 400. Omitted
- * fields are left untouched (an empty body is a no-op returning the
- * current values).
+ * (`nota|pdf|imagen|examen|media|intento`; anything else is a plain 400).
+ * `examen` is the exam paper itself (la consigna); `intento` is a student's
+ * attempt at that exam. `null` temaId clears the assignment; a provided
+ * temaId must belong to the same materia (and user) as the fuente,
+ * otherwise 400. Omitted fields are left untouched (an empty body is a
+ * no-op returning the current values).
  *
- * `tipo` reclassification: when tipo CHANGES to a non-`examen` tipo
- * WITHOUT explicit `tags` in the same body, any `examen/*` tags are stripped in
- * the same update (explicit tags win and are applied as-is instead).
- * Moving TO `examen` without tags leaves tags untouched — assigning an
- * exam group (`examen/<slug>` tag) stays the user's explicit action in
- * the Exams UI, so such a fuente lands in the unassigned bucket. When
- * `tipo` is absent, tema/tags behavior is unchanged.
+ * `tipo` reclassification tag rules (only when tipo actually CHANGES and
+ * the body carries NO explicit `tags`; explicit tags always win as-is):
+ * - to `nota`/`pdf`/`imagen`/`media`: `examen/*` tags are stripped in the
+ *   same update (the fuente leaves the exam group).
+ * - to `examen` (consigna): tags are kept intact — the consigna belongs
+ *   to the same exam group, and the frontend adds a `rol/consigna`-style
+ *   tag explicitly when needed. Assigning an exam group (`examen/<slug>`)
+ *   stays the user's explicit action in the Exams UI, so such a fuente
+ *   lands in the unassigned bucket until then.
+ * - to `intento`: tags are kept intact — an attempt belongs to the same
+ *   exam group, so existing `examen/*` tags (group membership) survive.
+ * When `tipo` is absent, tema/tags behavior is unchanged.
  *
  * Responses:
  * - 200 `{ ok, id, temaId, tags, tipo }`
@@ -129,19 +142,24 @@ export async function PATCH(
     if (typeof body.tipo !== "string" || !VALID_TIPOS.has(body.tipo)) {
       return jsonError(
         400,
-        "tipo must be one of nota|pdf|imagen|examen|media"
+        "tipo must be one of nota|pdf|imagen|examen|media|intento"
       );
     }
     tipo = body.tipo;
   }
 
   const currentTags = normalizeTags(fuente.tags ?? []);
-  // Reclassifying away from exams drops the exam group in the same
-  // update — unless the caller sent explicit tags, which win as-is.
-  // Moving to `examen` never touches tags (group assignment is explicit).
+  // Tag cleanup on reclassification (see JSDoc for the full rules):
+  // changing tipo to anything other than `examen` (consigna) or `intento`
+  // (a student's attempt — both belong to the same exam group) drops the
+  // `examen/*` group tags in the same update, unless the caller sent
+  // explicit tags, which win as-is. Moving to `examen` or `intento`
+  // without explicit tags keeps tags intact (group membership preserved;
+  // the frontend adds `rol/consigna` explicitly when needed).
   const stripExamTags =
     hasTipo &&
     tipo !== "examen" &&
+    tipo !== "intento" &&
     tipo !== (fuente.tipo ?? null) &&
     !hasTags;
   const nextTemaId = hasTemaId ? temaId : (fuente.tema_id ?? null);

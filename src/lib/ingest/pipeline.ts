@@ -12,6 +12,12 @@
  *
  * Dependencies (Supabase + AI client) are injected so the pipeline stays
  * unit-testable offline.
+ *
+ * Tag sync: both entry points union their caller-provided tags (the base
+ * set) with the tags found in the markdown itself (YAML frontmatter
+ * `tags:` + inline `#tokens`, via `./frontmatter-sync.ts`), so tags
+ * edited inside the `.md` land in `fuentes.tags` on ingest/reindex
+ * without ever dropping a caller/stored tag (additive union, cap 20).
  */
 
 import type { AiClient } from "../ai/client";
@@ -22,6 +28,11 @@ import type {
 } from "../supabase/types";
 import { chunkMarkdown, type MarkdownChunk } from "./chunking";
 import type { DbClient } from "./db";
+import {
+  extractMarkdownTags,
+  mergeTagsWithMarkdown,
+  syncTagsWithMarkdown,
+} from "./frontmatter-sync";
 import { extractWikilinks } from "./parse";
 import { normalizeTags } from "./tags";
 
@@ -31,7 +42,11 @@ export interface IngestTextSourceInput {
   userId: string;
   materiaId: string;
   temaId?: string | null;
-  /** Obsidian-style tags for the fuente row; normalized via `normalizeTags`. */
+  /**
+   * Obsidian-style tags for the fuente row; normalized via `normalizeTags`
+   * and used as the base set: tags found in `md` (frontmatter + inline
+   * `#tokens`) are unioned in, so omitting `tags` derives them from `md`.
+   */
   tags?: string[];
   title: string;
   kind: IngestKind;
@@ -255,7 +270,9 @@ export async function ingestTextSource(
       materia_id: input.materiaId,
       tema_id: input.temaId ?? null,
       // `tags` column: see cast note in `chunkEmbedFuente` (types regen pending).
-      tags: normalizeTags(input.tags),
+      // Caller tags are the base set, unioned with the markdown's own
+      // frontmatter/inline tags so `.md`-side edits reach the DB.
+      tags: mergeTagsWithMarkdown(input.tags, md),
       tipo: input.kind,
       titulo: input.title?.trim() ? input.title : "Untitled",
       md_content: isNota ? md : null,
@@ -294,8 +311,11 @@ export interface IngestUploadedSourceInput {
   /** Omit (undefined) to read it from the fuente row; pass null explicitly for "no tema". */
   temaId?: string | null;
   /**
-   * Obsidian-style tags; when provided (even `[]`) they replace the row's
-   * tags on update. Omit to leave the tags stored at insert time untouched.
+   * Obsidian-style tags; when provided (even `[]`) they are the base set
+   * replacing the row's tags on update, unioned with the tags found in
+   * `md` (frontmatter + inline `#tokens`). Omit to keep the tags stored
+   * at insert time as the base set, still unioned with `md`'s tags (and
+   * left completely untouched when `md` carries no tags).
    */
   tags?: string[];
   /** Fuente tipo; read from the row when omitted. */
@@ -335,24 +355,64 @@ export async function ingestUploadedSource(
   }
 
   let { userId, materiaId, temaId, kind } = input;
+  // Tags already stored on the row (base set when the caller omits
+  // `tags`); captured whenever the row is loaded below. `tags` is not
+  // in the generated `Database` types yet (migration 000004), hence
+  // `select("*")` + cast, same as PATCH /api/sources/[id].
+  let storedTags: string[] | undefined;
   if (!userId || !materiaId || !kind || temaId === undefined) {
-    const { data: row, error: rowError } = await supabase
+    const { data: rowData, error: rowError } = await supabase
       .from("fuentes")
-      .select("user_id, materia_id, tema_id, tipo")
+      .select("*")
       .eq("id", input.fuenteId)
       .single();
-    if (rowError || !row) {
+    if (rowError || !rowData) {
       throw new Error(
         `${label}: failed to load fuente ${input.fuenteId}: ${rowError?.message ?? "no row returned"}`
       );
     }
-    userId ??= row.user_id as string;
-    materiaId ??= row.materia_id as string;
-    if (temaId === undefined) temaId = (row.tema_id as string | null) ?? null;
-    kind ??= row.tipo as IngestKind;
+    const row = rowData as unknown as {
+      user_id: string;
+      materia_id: string;
+      tema_id: string | null;
+      tipo: IngestKind;
+      tags?: string[] | null;
+    };
+    userId ??= row.user_id;
+    materiaId ??= row.materia_id;
+    if (temaId === undefined) temaId = row.tema_id ?? null;
+    kind ??= row.tipo;
+    storedTags = normalizeTags(row.tags ?? []);
   }
   if (!userId || !materiaId || !kind) {
     throw new Error(`${label}: userId, materiaId and kind are required.`);
+  }
+
+  // Tag sync (additive, never drops the base set):
+  // - caller `tags` provided -> base set is the caller's, unioned with
+  //   the markdown's frontmatter/inline tags;
+  // - caller `tags` omitted + `md` has tags -> base set is whatever is
+  //   already stored on the row, loaded best-effort if the row was not
+  //   fetched above (a failed lookup must not sink the ingestion; the
+  //   markdown tags are still stored);
+  // - omitted + no markdown tags -> `undefined`, leaving the row's
+  //   stored tags untouched (previous behavior).
+  let effectiveTags: string[] | undefined;
+  if (input.tags !== undefined) {
+    effectiveTags = mergeTagsWithMarkdown(input.tags, md);
+  } else if (extractMarkdownTags(md).length > 0) {
+    if (storedTags === undefined) {
+      const { data: tagsRowData } = await supabase
+        .from("fuentes")
+        .select("*")
+        .eq("id", input.fuenteId)
+        .maybeSingle();
+      const tagsRow = tagsRowData as unknown as {
+        tags?: string[] | null;
+      } | null;
+      storedTags = normalizeTags(tagsRow?.tags ?? []);
+    }
+    effectiveTags = syncTagsWithMarkdown(storedTags, md).tags;
   }
 
   return chunkEmbedFuente(supabase, aiClient, {
@@ -361,7 +421,7 @@ export async function ingestUploadedSource(
     userId,
     materiaId,
     temaId: temaId ?? null,
-    tags: input.tags !== undefined ? normalizeTags(input.tags) : undefined,
+    tags: effectiveTags,
     kind,
     md,
     modeloEmbedding: input.modeloEmbedding?.trim() || undefined,

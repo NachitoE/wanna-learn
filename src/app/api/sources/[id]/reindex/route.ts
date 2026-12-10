@@ -6,9 +6,14 @@ import {
 } from "@/lib/ingest/ai-config";
 import { chunkMarkdown } from "@/lib/ingest/chunking";
 import type { DbClient } from "@/lib/ingest/db";
+import {
+  syncTagsWithMarkdown,
+  tagListsEqual,
+} from "@/lib/ingest/frontmatter-sync";
 import { extractWikilinks } from "@/lib/ingest/parse";
+import { normalizeTags } from "@/lib/ingest/tags";
 import { createClient } from "@/lib/supabase/server";
-import type { TablesInsert } from "@/lib/supabase/types";
+import type { TablesInsert, TablesUpdate } from "@/lib/supabase/types";
 
 /** Fixed deployment dimension for `chunks.embedding vector(1536)` (SPEC §5). */
 const EMBEDDING_DIM = 1536;
@@ -104,6 +109,18 @@ async function restoreNotaLinks(
   }
 }
 
+interface FuenteRow {
+  id: string;
+  titulo: string;
+  tipo: string;
+  md_content: string | null;
+  extracted_md: string | null;
+  materia_id: string;
+  tema_id: string | null;
+  /** `tags` column (migration 000004); absent from generated types yet. */
+  tags?: string[] | null;
+}
+
 /**
  * POST /api/sources/[id]/reindex
  *
@@ -111,6 +128,18 @@ async function restoreNotaLinks(
  * stored text (`md_content` for edited notes, falling back to
  * `extracted_md`). The stored markdown is the source of truth, so a failed
  * reindex is always retryable by calling this endpoint again.
+ *
+ * Tag sync: the markdown's tags (YAML frontmatter `tags:` + inline
+ * `#tokens`, via `syncTagsWithMarkdown`) are unioned onto the tags
+ * already stored in `fuentes.tags` and persisted back when the union
+ * differs. The union is additive — stored (PATCH-side) tags are the
+ * base set and are never dropped by a reindex (only the shared 20-tag
+ * cap applies, stored tags first). The update is best-effort and runs
+ * after a successful embed/chunk/link replace, just before marking the
+ * fuente `lista`: a tag-sync failure does not fail the reindex and is
+ * reported as `tagsSyncError`. The success response carries
+ * `tagsSynced` (tags stored in `fuentes.tags` after the sync),
+ * `tagsAdded` (tags newly synced from the markdown) and `tags`.
  *
  * Limitation — no transaction in PostgREST: the delete + re-insert of chunks
  * (and links) cannot be atomic. Mitigations used here, in order: (1) embed
@@ -134,19 +163,30 @@ export async function POST(
   } = await supabase.auth.getUser();
   if (!user) return jsonError(401, "unauthorized");
 
-  const { data: fuente, error: fuenteError } = await supabase
+  // `select("*")` so the not-yet-regenerated `Database` types (no
+  // `tags` column yet) don't block reading the stored tags (same
+  // pattern as PATCH /api/sources/[id]).
+  const { data: fuenteData, error: fuenteError } = await supabase
     .from("fuentes")
-    .select("id,titulo,tipo,md_content,extracted_md,materia_id,tema_id")
+    .select("*")
     .eq("id", fuenteId)
     .eq("user_id", user.id)
     .maybeSingle();
   if (fuenteError) return jsonError(500, fuenteError.message);
+  const fuente = fuenteData as unknown as FuenteRow | null;
   if (!fuente) return jsonError(404, "fuente not found");
 
   const text = fuente.md_content ?? fuente.extracted_md ?? "";
   if (!text.trim()) {
     return jsonError(400, "fuente has no text content to reindex");
   }
+
+  // Markdown-side tags (frontmatter `tags:` + inline `#tokens`) unioned
+  // onto the stored tags. Computed now, persisted below only after the
+  // embed/chunk/link replace has succeeded (see tag sync note above).
+  const existingTags = normalizeTags(fuente.tags ?? []);
+  const tagSync = syncTagsWithMarkdown(existingTags, text);
+  const tagsChanged = !tagListsEqual(tagSync.tags, existingTags);
 
   let stored: Awaited<ReturnType<typeof requireStoredAiClient>>;
   try {
@@ -322,6 +362,40 @@ export async function POST(
     }
   }
 
+  // Best-effort tag sync, after the successful embed/chunk/link replace
+  // and before marking `lista`: a failure here must not fail the
+  // reindex (the chunks are already correct and a retry re-syncs).
+  // `tagsSynced` = tags stored in `fuentes.tags` after the sync (the
+  // additive union on success/no-change, the previously stored tags
+  // when the update fails); `tagsAdded` = tags newly synced from md.
+  let tagsSynced = existingTags.length;
+  let tagsAdded = 0;
+  let syncedTags = existingTags;
+  let tagsSyncError: string | undefined;
+  if (tagsChanged) {
+    try {
+      const { error: tagsError } = await supabase
+        .from("fuentes")
+        // `tags` column exists in the DB (migration 000004_fuentes_tags)
+        // but not in the generated `Database` types yet — regen
+        // types.ts to drop this cast.
+        .update({
+          tags: tagSync.tags,
+        } as unknown as TablesUpdate<"fuentes">)
+        .eq("id", fuenteId)
+        .eq("user_id", user.id);
+      if (tagsError) throw new Error(tagsError.message);
+      syncedTags = tagSync.tags;
+      tagsSynced = tagSync.tags.length;
+      tagsAdded = tagSync.addedTags.length;
+    } catch (error) {
+      tagsSyncError = errorMessage(error);
+      console.warn(
+        `[reindex] failed to sync tags for fuente ${fuenteId}: ${tagsSyncError}`
+      );
+    }
+  }
+
   const { error: readyError } = await supabase
     .from("fuentes")
     .update({ estado_ingesta: "lista", error_ingesta: null })
@@ -337,5 +411,9 @@ export async function POST(
     ok: true,
     fuenteId,
     chunkCount: chunks.length,
+    tagsSynced,
+    tagsAdded,
+    tags: syncedTags,
+    ...(tagsSyncError ? { tagsSyncError } : {}),
   });
 }

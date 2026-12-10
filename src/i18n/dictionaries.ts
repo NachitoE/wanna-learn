@@ -83,6 +83,33 @@ export const en = {
   progress: "Question",
   of: "of",
   demoNote: "Sample workspace data — will be replaced by your Supabase content.",
+  loading: "Loading…",
+  generating: "Generating…",
+  submitting: "Submitting…",
+  countPerType: "Questions per type",
+  loginRequired: "You need to sign in to do this.",
+  emailNotConfirmed:
+    "Email not confirmed yet. Confirm your account using the link we emailed you, then sign in.",
+  resendConfirmation: "Resend confirmation email",
+  confirmationSent: "Confirmation email sent. Check your inbox.",
+  quizNotFound: "Quiz not found.",
+  noQuizzesYet: "No quizzes yet. Generate one from a subject workspace.",
+  quizGenAiNotConfigured:
+    "AI is not configured yet. Add your provider, models and API key in Settings, then try again.",
+  quizGenFailed: "Quiz generation failed. Please try again.",
+  quizGenEmpty:
+    "No questions could be generated from the selected sources. Select more content or lower the counts.",
+  quizGenNoTypes: "Select at least one question type with a count above zero.",
+  quizLoadError: "Could not load this quiz.",
+  quizEmpty: "This quiz has no questions yet.",
+  submitQuiz: "Submit quiz",
+  quizSubmitError: "Could not submit your answers. Please try again.",
+  answered: "answered",
+  correctAnswer: "Correct answer",
+  yourAnswer: "Your answer",
+  trueLabel: "True",
+  falseLabel: "False",
+  noPatterns: "No error patterns yet. Wrong answers from your quizzes will show up here.",
 } as const;
 
 export type Dictionary = { [K in keyof typeof en]: string };
@@ -173,6 +200,33 @@ export const es: Record<keyof typeof en, string> = {
   progress: "Pregunta",
   of: "de",
   demoNote: "Datos de ejemplo del espacio de trabajo — se reemplazan por tu contenido de Supabase.",
+  loading: "Cargando…",
+  generating: "Generando…",
+  submitting: "Enviando…",
+  countPerType: "Preguntas por tipo",
+  loginRequired: "Necesitás iniciar sesión para esto.",
+  emailNotConfirmed:
+    "Tu email todavía no está confirmado. Confirmá tu cuenta con el link que te enviamos y después iniciá sesión.",
+  resendConfirmation: "Reenviar email de confirmación",
+  confirmationSent: "Email de confirmación enviado. Revisá tu casilla.",
+  quizNotFound: "Quiz no encontrado.",
+  noQuizzesYet: "Todavía no hay quizzes. Generá uno desde el espacio de trabajo de una materia.",
+  quizGenAiNotConfigured:
+    "La IA todavía no está configurada. Cargá tu proveedor, modelos y clave API en Configuración y probá de nuevo.",
+  quizGenFailed: "La generación del quiz falló. Probá de nuevo.",
+  quizGenEmpty:
+    "No se pudieron generar preguntas desde las fuentes elegidas. Elegí más contenido o bajá las cantidades.",
+  quizGenNoTypes: "Elegí al menos un tipo de pregunta con cantidad mayor a cero.",
+  quizLoadError: "No se pudo cargar este quiz.",
+  quizEmpty: "Este quiz todavía no tiene preguntas.",
+  submitQuiz: "Enviar quiz",
+  quizSubmitError: "No se pudieron enviar tus respuestas. Probá de nuevo.",
+  answered: "respondidas",
+  correctAnswer: "Respuesta correcta",
+  yourAnswer: "Tu respuesta",
+  trueLabel: "Verdadero",
+  falseLabel: "Falso",
+  noPatterns: "Todavía no hay patrones de error. Las respuestas incorrectas de tus quizzes van a aparecer acá.",
 };
 
 export const dictionaries: Record<Locale, Dictionary> = { en, es };

@@ -2,10 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { useLocale } from "./LocaleProvider";
 import { LiveMarkdownEditor } from "./LiveMarkdownEditor";
 import { useSubjects } from "@/lib/store";
+import { createClient } from "@/lib/supabase/client";
+import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { findBacklinks, type Source, type SourceKind } from "@/lib/mock-data";
 
 const KIND_KEYS: Record<SourceKind, "sourceNote" | "sourcePdf" | "sourceImage" | "sourceExam"> = {
@@ -23,7 +25,8 @@ const RIBBON_BTN_ACTIVE =
   "bg-blue-600/15 text-blue-600 hover:bg-blue-600/20 dark:bg-blue-400/15 dark:text-blue-400 dark:hover:bg-blue-400/20";
 
 export function Workspace() {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
+  const router = useRouter();
   const params = useParams<{ id: string }>();
   const subjectId = params.id;
   const { subjects, updateSourceBody } = useSubjects();
@@ -37,7 +40,14 @@ export function Workspace() {
   const [generatorOpen, setGeneratorOpen] = useState(false);
   const [selectedSources, setSelectedSources] = useState<Set<string>>(new Set());
   const [quizTypes, setQuizTypes] = useState<Record<QuizTypeKey, boolean>>({ mcq: true, vf: true, fill: true });
+  const [quizCounts, setQuizCounts] = useState<Record<QuizTypeKey, number>>({ mcq: 3, vf: 3, fill: 3 });
   const [difficulty, setDifficulty] = useState<"easy" | "standard" | "hard">("standard");
+  const [focus, setFocus] = useState("");
+  const [generating, setGenerating] = useState(false);
+  const [genError, setGenError] = useState<
+    "login" | "ai" | "empty" | "noTypes" | "generic" | null
+  >(null);
+  const [genErrorDetail, setGenErrorDetail] = useState<string | null>(null);
   // Obsidian frame state (vault/workspace chrome)
   const [showExplorer, setShowExplorer] = useState(true);
   const [showWorkspaces, setShowWorkspaces] = useState(false);
@@ -122,6 +132,96 @@ export function Workspace() {
     updateSourceBody(subject.id, selected.id, draft ?? selected.body ?? "", subjects);
     setSavedMsg(true);
     window.setTimeout(() => setSavedMsg(false), 2500);
+  };
+
+  const requestedTotal = (Object.keys(quizTypes) as QuizTypeKey[]).reduce(
+    (sum, key) => sum + (quizTypes[key] ? quizCounts[key] : 0),
+    0,
+  );
+
+  const generateQuiz = async () => {
+    if (generating) return;
+    setGenError(null);
+    setGenErrorDetail(null);
+    if (requestedTotal <= 0) {
+      setGenError("noTypes");
+      return;
+    }
+    // Unconfigured or anonymous generation is a login error, never a redirect.
+    if (!isSupabaseConfigured || !isUuid(subject.id)) {
+      setGenError("login");
+      return;
+    }
+    setGenerating(true);
+    try {
+      const supabase = createClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (!session?.user) {
+        setGenError("login");
+        return;
+      }
+
+      const fuenteIds = [...selectedSources].filter(isUuid);
+      const temaIds = subject.topics
+        .filter(
+          (topic) =>
+            isUuid(topic.id) &&
+            topic.sources.some((source) => selectedSources.has(source.id)),
+        )
+        .map((topic) => topic.id);
+
+      const res = await fetch("/api/quizzes/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          materiaId: subject.id,
+          fuenteIds,
+          temaIds,
+          tipos: {
+            mcq: quizTypes.mcq ? quizCounts.mcq : 0,
+            vf: quizTypes.vf ? quizCounts.vf : 0,
+            fill: quizTypes.fill ? quizCounts.fill : 0,
+          },
+          dificultad: difficulty,
+          focus: focus.trim() || undefined,
+          locale,
+        }),
+      });
+
+      let data: { quizId?: string; questionCount?: number; got?: number; error?: string } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        // non-JSON error body: status mapping below still applies
+      }
+
+      if (res.status === 401) {
+        setGenError("login");
+        return;
+      }
+      if (res.status === 503) {
+        setGenError("ai");
+        if (data.error) setGenErrorDetail(data.error);
+        return;
+      }
+      if (!res.ok) {
+        setGenError("generic");
+        if (data.error) setGenErrorDetail(data.error);
+        return;
+      }
+      const got = data.questionCount ?? data.got ?? 0;
+      if (!data.quizId || got <= 0) {
+        setGenError("empty");
+        return;
+      }
+      router.push(`/quiz/${data.quizId}`);
+    } catch {
+      setGenError("generic");
+    } finally {
+      setGenerating(false);
+    }
   };
 
   return (
@@ -395,7 +495,23 @@ export function Workspace() {
                         checked={quizTypes[key]}
                         onChange={() => setQuizTypes((q) => ({ ...q, [key]: !q[key] }))}
                       />
-                      {label}
+                      <span className="flex-1">{label}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={10}
+                        value={quizCounts[key]}
+                        disabled={!quizTypes[key]}
+                        aria-label={`${label} (${t.countPerType})`}
+                        onChange={(e) => {
+                          const n = Number.parseInt(e.target.value, 10);
+                          setQuizCounts((c) => ({
+                            ...c,
+                            [key]: Number.isNaN(n) ? 0 : Math.min(10, Math.max(0, n)),
+                          }));
+                        }}
+                        className="w-14 rounded-sm border border-zinc-300 px-1.5 py-1 text-right dark:border-zinc-700 dark:bg-zinc-900"
+                      />
                     </label>
                   ))}
                 </fieldset>
@@ -414,16 +530,47 @@ export function Workspace() {
                 <label className="block">
                   <span className="mb-1 block font-medium">{t.focusPrompt}</span>
                   <input
+                    value={focus}
+                    onChange={(e) => setFocus(e.target.value)}
                     placeholder={t.focusPlaceholder}
                     className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
                   />
                 </label>
-                <Link
-                  href="/quiz/demo"
-                  className="block rounded-sm bg-blue-600 px-4 py-2 text-center font-medium text-white hover:bg-blue-500"
+                <button
+                  type="button"
+                  onClick={generateQuiz}
+                  disabled={generating}
+                  className="block w-full rounded-sm bg-blue-600 px-4 py-2 text-center font-medium text-white hover:bg-blue-500 disabled:opacity-50"
                 >
-                  {t.generateQuiz}: {getDemoCount(quizTypes)} {t.questions}
-                </Link>
+                  {generating
+                    ? t.generating
+                    : `${t.generateQuiz}: ${requestedTotal} ${t.questions}`}
+                </button>
+                {genError && (
+                  <div
+                    role="alert"
+                    className="rounded-sm border border-red-300 bg-red-50 p-2 text-xs text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200"
+                  >
+                    <p>
+                      {genError === "login" && t.loginRequired}
+                      {genError === "ai" && t.quizGenAiNotConfigured}
+                      {genError === "empty" && t.quizGenEmpty}
+                      {genError === "noTypes" && t.quizGenNoTypes}
+                      {genError === "generic" && t.quizGenFailed}
+                    </p>
+                    {genError === "login" && (
+                      <Link href="/login" className="mt-1 inline-block font-medium underline">
+                        {t.login}
+                      </Link>
+                    )}
+                    {genError === "ai" && (
+                      <Link href="/settings" className="mt-1 inline-block font-medium underline">
+                        {t.settings}
+                      </Link>
+                    )}
+                    {genErrorDetail && <p className="mt-1 opacity-80">{genErrorDetail}</p>}
+                  </div>
+                )}
                 <p className="text-xs text-zinc-500">{t.basedOnlyOn}</p>
               </div>
             )}
@@ -527,6 +674,9 @@ function RibbonIcon({ children }: { children: ReactNode }) {
   );
 }
 
-function getDemoCount(types: Record<QuizTypeKey, boolean>): number {
-  return Object.values(types).filter(Boolean).length;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string): boolean {
+  return UUID_RE.test(value);
 }

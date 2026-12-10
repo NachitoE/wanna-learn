@@ -1,10 +1,10 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useLocale } from "./LocaleProvider";
-import { MarkdownPreview } from "./MarkdownPreview";
+import { LiveMarkdownEditor } from "./LiveMarkdownEditor";
 import { useSubjects } from "@/lib/store";
 import { findBacklinks, type Source, type SourceKind } from "@/lib/mock-data";
 
@@ -17,6 +17,11 @@ const KIND_KEYS: Record<SourceKind, "sourceNote" | "sourcePdf" | "sourceImage" |
 
 type QuizTypeKey = "mcq" | "vf" | "fill";
 
+const RIBBON_BTN =
+  "flex h-9 w-9 shrink-0 items-center justify-center rounded-sm text-zinc-500 transition-colors hover:bg-zinc-200 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100";
+const RIBBON_BTN_ACTIVE =
+  "bg-blue-600/15 text-blue-600 hover:bg-blue-600/20 dark:bg-blue-400/15 dark:text-blue-400 dark:hover:bg-blue-400/20";
+
 export function Workspace() {
   const { t } = useLocale();
   const params = useParams<{ id: string }>();
@@ -26,13 +31,20 @@ export function Workspace() {
 
   const firstSource = subject?.topics.flatMap((topic) => topic.sources)[0];
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [mode, setMode] = useState<"preview" | "edit">("preview");
   const [draft, setDraft] = useState<string | null>(null);
+  const draftSourceIdRef = useRef<string | null>(null);
   const [savedMsg, setSavedMsg] = useState(false);
   const [generatorOpen, setGeneratorOpen] = useState(false);
   const [selectedSources, setSelectedSources] = useState<Set<string>>(new Set());
   const [quizTypes, setQuizTypes] = useState<Record<QuizTypeKey, boolean>>({ mcq: true, vf: true, fill: true });
   const [difficulty, setDifficulty] = useState<"easy" | "standard" | "hard">("standard");
+  // Obsidian frame state (vault/workspace chrome)
+  const [showExplorer, setShowExplorer] = useState(true);
+  const [showWorkspaces, setShowWorkspaces] = useState(false);
+  const [showBacklinks, setShowBacklinks] = useState(true);
+  const [openTabIds, setOpenTabIds] = useState<string[]>([]);
+  const [collapsedTopics, setCollapsedTopics] = useState<Set<string>>(new Set());
+  const subjectIdRef = useRef<string | null>(null);
 
   const allSources = useMemo(
     () => subject?.topics.flatMap((topic) => topic.sources.map((s) => ({ ...s, topicTitle: topic.title }))) ?? [],
@@ -40,11 +52,61 @@ export function Workspace() {
   );
   const selected = allSources.find((s) => s.id === (selectedId ?? firstSource?.id));
 
+  // Switching materia = switching vault: drop the previous materia's tabs,
+  // selection and workspace popover so only its context remains visible.
+  // Declared before the draft effect so the draft re-inits from the new
+  // materia's first source in the same commit.
+  useEffect(() => {
+    if (subject && subjectIdRef.current !== subject.id) {
+      subjectIdRef.current = subject.id;
+      setOpenTabIds([]);
+      setSelectedId(null);
+      setShowWorkspaces(false);
+    }
+  }, [subject]);
+
+  // Initialize the draft from the selected source's body whenever the
+  // selection changes (topic/source switch, backlink click, subject change).
+  // The ref guard keeps store updates (e.g. after save) from clobbering typing.
+  useEffect(() => {
+    if (selected && draftSourceIdRef.current !== selected.id) {
+      draftSourceIdRef.current = selected.id;
+      setDraft(selected.body ?? "");
+    }
+  }, [selected]);
+
   if (!subject) return <p className="p-8 text-sm">…</p>;
 
   const kindLabel = (kind: SourceKind) => t[KIND_KEYS[kind]];
   const backlinks = selected ? findBacklinks(subject, selected.title) : [];
-  const shownBody = draft ?? selected?.body ?? "";
+
+  const sourceById = new Map(allSources.map((s) => [s.id, s]));
+  const validTabIds = openTabIds.filter((id) => sourceById.has(id));
+  const displayedTabIds = validTabIds.length > 0 ? validTabIds : selected ? [selected.id] : [];
+
+  const openSource = (id: string) => {
+    setSelectedId(id);
+    setOpenTabIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+  };
+
+  const closeTab = (id: string) => {
+    const remaining = displayedTabIds.filter((tabId) => tabId !== id);
+    setOpenTabIds(remaining);
+    if (selected?.id === id) {
+      const index = displayedTabIds.indexOf(id);
+      const next = remaining[index] ?? remaining[index - 1] ?? remaining[0];
+      if (next) setSelectedId(next);
+    }
+  };
+
+  const toggleTopic = (id: string) => {
+    setCollapsedTopics((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const toggleSource = (id: string) => {
     setSelectedSources((prev) => {
@@ -56,189 +118,412 @@ export function Workspace() {
   };
 
   const saveDraft = () => {
-    if (!selected || draft === null) return;
-    updateSourceBody(subject.id, selected.id, draft, subjects);
-    setDraft(null);
-    setMode("preview");
+    if (!selected) return;
+    updateSourceBody(subject.id, selected.id, draft ?? selected.body ?? "", subjects);
     setSavedMsg(true);
     window.setTimeout(() => setSavedMsg(false), 2500);
   };
 
   return (
-    <main className="mx-auto grid w-full max-w-7xl flex-1 gap-4 px-4 py-6 lg:grid-cols-[280px_1fr_260px]">
-      {/* Tree */}
-      <aside className="rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
-        <h1 className="font-semibold">{subject.name}</h1>
-        <p className="mb-3 text-xs text-zinc-500">{t.basedOnlyOn}</p>
-        {subject.topics.map((topic) => (
-          <div key={topic.id} className="mb-3">
-            <p className="text-xs font-semibold uppercase tracking-wide text-zinc-400">{topic.title}</p>
-            <ul className="mt-1 space-y-1">
-              {topic.sources.map((source: Source) => (
-                <li key={source.id}>
-                  <button
-                    type="button"
-                    onClick={() => { setSelectedId(source.id); setDraft(null); setMode("preview"); }}
-                    className={`w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-900 ${
-                      selected?.id === source.id ? "bg-zinc-100 font-medium dark:bg-zinc-900" : ""
-                    }`}
-                  >
-                    <span className="mr-1 text-xs text-zinc-400">{kindLabel(source.kind)}</span>
-                    {source.title}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ))}
-        <Link href={`/subjects/${subject.id}/patterns`} className="mt-2 inline-block text-sm text-blue-600 hover:underline dark:text-blue-400">
-          {t.patterns} →
-        </Link>
-      </aside>
-
-      {/* Editor / viewer */}
-      <section className="rounded-xl border border-zinc-200 p-4 dark:border-zinc-800">
-        {selected ? (
-          <>
-            <div className="mb-3 flex items-center gap-2">
-              <h2 className="font-semibold">{selected.title}</h2>
-              <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-xs dark:bg-zinc-900">
-                {kindLabel(selected.kind)} · {selected.status === "ready" ? t.ready : t.processing}
-              </span>
-              {selected.kind === "note" && (
-                <span className="ml-auto flex gap-1 text-sm">
-                  {(["preview", "edit"] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setMode(m)}
-                      className={`rounded-md px-2 py-1 ${mode === m ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900" : "hover:bg-zinc-100 dark:hover:bg-zinc-900"}`}
-                    >
-                      {m === "preview" ? t.preview : t.edit}
-                    </button>
-                  ))}
-                </span>
-              )}
-            </div>
-
-            {selected.kind === "note" && mode === "edit" ? (
-              <>
-                <textarea
-                  value={draft ?? selected.body ?? ""}
-                  onChange={(e) => setDraft(e.target.value)}
-                  rows={18}
-                  className="w-full rounded-md border border-zinc-300 p-3 font-mono text-sm dark:border-zinc-700 dark:bg-zinc-900"
-                />
-                <div className="mt-2 flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={saveDraft}
-                    className="rounded-md bg-zinc-900 px-4 py-2 text-sm font-medium text-white hover:bg-zinc-700 dark:bg-zinc-100 dark:text-zinc-900"
-                  >
-                    {t.save}
-                  </button>
-                  {savedMsg && <span className="text-xs text-emerald-600">{t.saved}</span>}
-                </div>
-              </>
-            ) : selected.kind === "note" ? (
-              <MarkdownPreview content={shownBody} />
-            ) : (
-              <p className="rounded-md border border-dashed border-zinc-300 p-4 text-sm text-zinc-500 dark:border-zinc-700">
-                {selected.title} — {kindLabel(selected.kind)}
-              </p>
-            )}
-          </>
-        ) : (
-          <p className="text-sm text-zinc-500">No sources yet</p>
-        )}
-      </section>
-
-      {/* Right panel */}
-      <aside className="space-y-4">
-        <div className="rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
+    <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col px-2 pt-2 pb-0 sm:px-3">
+      <div className="flex min-h-0 flex-1 flex-col gap-2 lg:flex-row">
+        {/* Ribbon: far-left slim icon rail (Obsidian-style), top row on small screens */}
+        <aside className="relative flex shrink-0 flex-row items-center gap-1 rounded-sm border border-zinc-200 bg-zinc-50 p-1 dark:border-zinc-800 dark:bg-zinc-900/60 lg:flex-col lg:items-stretch">
+          <button
+            type="button"
+            onClick={() => setShowExplorer((v) => !v)}
+            title={t.sources}
+            aria-label={t.sources}
+            aria-pressed={showExplorer}
+            className={`${RIBBON_BTN} ${showExplorer ? RIBBON_BTN_ACTIVE : ""}`}
+          >
+            <RibbonIcon>
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </RibbonIcon>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowWorkspaces((v) => !v)}
+            title={t.subjects}
+            aria-label={t.subjects}
+            aria-pressed={showWorkspaces}
+            className={`${RIBBON_BTN} ${showWorkspaces ? RIBBON_BTN_ACTIVE : ""}`}
+          >
+            <RibbonIcon>
+              <polygon points="12 2 2 7 12 12 22 7 12 2" />
+              <polyline points="2 17 12 22 22 17" />
+              <polyline points="2 12 12 17 22 12" />
+            </RibbonIcon>
+          </button>
           <button
             type="button"
             onClick={() => setGeneratorOpen((v) => !v)}
-            className="w-full rounded-md bg-zinc-900 px-4 py-2 text-sm font-medium text-white hover:bg-zinc-700 dark:bg-zinc-100 dark:text-zinc-900"
+            title={t.generateQuiz}
+            aria-label={t.generateQuiz}
+            aria-pressed={generatorOpen}
+            className={`${RIBBON_BTN} ${generatorOpen ? RIBBON_BTN_ACTIVE : ""}`}
           >
-            {t.generateQuiz}
+            <RibbonIcon>
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+            </RibbonIcon>
           </button>
-          {generatorOpen && (
-            <div className="mt-3 space-y-3 text-sm">
-              <fieldset>
-                <legend className="mb-1 font-medium">{t.selectSources}</legend>
-                {allSources.map((s) => (
-                  <label key={s.id} className="flex items-center gap-2 py-0.5">
-                    <input type="checkbox" checked={selectedSources.has(s.id)} onChange={() => toggleSource(s.id)} />
-                    <span className="truncate">{s.title}</span>
-                  </label>
-                ))}
-              </fieldset>
-              <fieldset>
-                <legend className="mb-1 font-medium">{t.questionTypes}</legend>
-                {([
-                  ["mcq", t.multipleChoice],
-                  ["vf", t.trueFalse],
-                  ["fill", t.fillBlank],
-                ] as [QuizTypeKey, string][]).map(([key, label]) => (
-                  <label key={key} className="flex items-center gap-2 py-0.5">
-                    <input
-                      type="checkbox"
-                      checked={quizTypes[key]}
-                      onChange={() => setQuizTypes((q) => ({ ...q, [key]: !q[key] }))}
-                    />
-                    {label}
-                  </label>
-                ))}
-              </fieldset>
-              <label className="block">
-                <span className="mb-1 block font-medium">{t.difficulty}</span>
-                <select
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as typeof difficulty)}
-                  className="w-full rounded-md border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+          <Link
+            href={`/subjects/${subject.id}/patterns`}
+            title={t.patterns}
+            aria-label={t.patterns}
+            className={RIBBON_BTN}
+          >
+            <RibbonIcon>
+              <line x1="18" y1="20" x2="18" y2="10" />
+              <line x1="12" y1="20" x2="12" y2="4" />
+              <line x1="6" y1="20" x2="6" y2="14" />
+            </RibbonIcon>
+          </Link>
+          <div className="flex-1 lg:flex-none" />
+          <Link href="/settings" title={t.settings} aria-label={t.settings} className={RIBBON_BTN}>
+            <RibbonIcon>
+              <line x1="4" y1="21" x2="4" y2="14" />
+              <line x1="4" y1="10" x2="4" y2="3" />
+              <line x1="12" y1="21" x2="12" y2="12" />
+              <line x1="12" y1="8" x2="12" y2="3" />
+              <line x1="20" y1="21" x2="20" y2="16" />
+              <line x1="20" y1="12" x2="20" y2="3" />
+              <line x1="1" y1="14" x2="7" y2="14" />
+              <line x1="9" y1="8" x2="15" y2="8" />
+              <line x1="17" y1="16" x2="23" y2="16" />
+            </RibbonIcon>
+          </Link>
+
+          {/* Workspaces (materias) switcher popover */}
+          {showWorkspaces && (
+            <div className="absolute left-0 top-full z-30 mt-1 w-56 rounded-sm border border-zinc-200 bg-white p-1 shadow-lg dark:border-zinc-800 dark:bg-zinc-900 lg:left-full lg:top-0 lg:ml-2 lg:mt-0">
+              <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
+                {t.subjects}
+              </p>
+              {subjects.map((s) => (
+                <Link
+                  key={s.id}
+                  href={`/subjects/${s.id}`}
+                  onClick={() => setShowWorkspaces(false)}
+                  className={`flex items-center gap-2 rounded-sm px-2 py-1.5 text-[13px] hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
+                    s.id === subject.id
+                      ? "font-medium text-blue-700 dark:text-blue-300"
+                      : "text-zinc-700 dark:text-zinc-300"
+                  }`}
                 >
-                  <option value="easy">{t.easy}</option>
-                  <option value="standard">{t.standard}</option>
-                  <option value="hard">{t.hard}</option>
-                </select>
-              </label>
-              <label className="block">
-                <span className="mb-1 block font-medium">{t.focusPrompt}</span>
-                <input
-                  placeholder={t.focusPlaceholder}
-                  className="w-full rounded-md border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
-                />
-              </label>
-              <Link
-                href="/quiz/demo"
-                className="block rounded-md bg-blue-600 px-4 py-2 text-center font-medium text-white hover:bg-blue-500"
-              >
-                {t.generateQuiz}: {getDemoCount(quizTypes)} {t.questions}
-              </Link>
-              <p className="text-xs text-zinc-500">{t.basedOnlyOn}</p>
+                  <span
+                    aria-hidden="true"
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: s.color }}
+                  />
+                  <span className="truncate">{s.name}</span>
+                  {s.id === subject.id && <span className="ml-auto text-xs">✓</span>}
+                </Link>
+              ))}
             </div>
           )}
-        </div>
+        </aside>
 
-        <div className="rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
-          <h3 className="mb-2 text-sm font-semibold">{t.backlinks}</h3>
-          {backlinks.length === 0 ? (
-            <p className="text-xs text-zinc-500">{t.noBacklinks}</p>
-          ) : (
-            <ul className="space-y-1 text-sm">
-              {backlinks.map((source) => (
-                <li key={source.id}>
-                  <button type="button" onClick={() => { setSelectedId(source.id); setDraft(null); }} className="text-blue-600 hover:underline dark:text-blue-400">
-                    {source.title}
+        {/* File explorer: Tema > Fuentes of THIS materia only */}
+        {showExplorer && (
+          <aside className="order-3 w-full shrink-0 rounded-sm border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-900/40 lg:order-2 lg:w-[260px]">
+            <p className="px-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
+              {t.sources}
+            </p>
+            <h1 className="px-1 text-sm font-semibold">{subject.name}</h1>
+            <p className="mb-2 px-1 text-[11px] text-zinc-500">{t.basedOnlyOn}</p>
+            {subject.topics.map((topic) => {
+              const collapsed = collapsedTopics.has(topic.id);
+              return (
+                <div key={topic.id} className="mb-1">
+                  <button
+                    type="button"
+                    onClick={() => toggleTopic(topic.id)}
+                    aria-expanded={!collapsed}
+                    className="flex w-full items-center gap-1 rounded-sm px-1 py-1 text-left text-[11px] font-semibold uppercase tracking-wide text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                  >
+                    <span className="text-[9px]">{collapsed ? "▸" : "▾"}</span>
+                    <span className="truncate">{topic.title}</span>
                   </button>
-                </li>
-              ))}
-            </ul>
+                  {!collapsed && (
+                    <ul className="mb-1 ml-2 space-y-px border-l border-zinc-200 pl-2 dark:border-zinc-800">
+                      {topic.sources.map((source: Source) => (
+                        <li key={source.id}>
+                          <button
+                            type="button"
+                            onClick={() => openSource(source.id)}
+                            className={`flex w-full items-center gap-1.5 rounded-sm px-1.5 py-1 text-left text-[13px] leading-5 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
+                              selected?.id === source.id
+                                ? "bg-blue-600/10 font-medium text-blue-700 dark:bg-blue-400/10 dark:text-blue-300"
+                                : "text-zinc-700 dark:text-zinc-300"
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                source.status === "ready" ? "bg-emerald-500" : "bg-amber-400"
+                              }`}
+                            />
+                            <span className="shrink-0 text-[10px] text-zinc-400">
+                              {kindLabel(source.kind)}
+                            </span>
+                            <span className="truncate">{source.title}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              );
+            })}
+          </aside>
+        )}
+
+        {/* Center: tabbed editor surface */}
+        <section className="order-2 min-w-0 flex-1 overflow-hidden rounded-sm border border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/40 lg:order-3">
+          {selected ? (
+            <>
+              {/* Open-file tabs */}
+              <div className="flex items-stretch gap-px overflow-x-auto border-b border-zinc-200 bg-zinc-100/70 dark:border-zinc-800 dark:bg-zinc-900/70">
+                {displayedTabIds.map((id) => {
+                  const tab = sourceById.get(id);
+                  if (!tab) return null;
+                  const active = tab.id === selected.id;
+                  return (
+                    <div
+                      key={tab.id}
+                      className={`flex shrink-0 items-center gap-1.5 border-r border-zinc-200 py-1.5 pl-3 pr-1.5 text-[13px] dark:border-zinc-800 ${
+                        active
+                          ? "bg-white font-medium text-zinc-900 dark:bg-zinc-950 dark:text-zinc-50"
+                          : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openSource(tab.id)}
+                        className="max-w-[180px] truncate"
+                        title={tab.title}
+                      >
+                        {tab.title}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => closeTab(tab.id)}
+                        aria-label={tab.title}
+                        title={tab.title}
+                        className="rounded-sm px-1 leading-4 text-zinc-400 hover:bg-zinc-200 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="p-3">
+                <div className="mb-3 flex items-center gap-2">
+                  <h2 className="text-sm font-semibold">{selected.title}</h2>
+                  <span className="rounded-full bg-zinc-200/70 px-2 py-0.5 text-[11px] dark:bg-zinc-800">
+                    {kindLabel(selected.kind)} · {selected.status === "ready" ? t.ready : t.processing}
+                  </span>
+                </div>
+
+                {selected.kind === "note" ? (
+                  <>
+                    <LiveMarkdownEditor
+                      key={selected.id}
+                      value={draft ?? selected.body ?? ""}
+                      onChange={setDraft}
+                      ariaLabel={selected.title}
+                    />
+                    <div className="mt-2 flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={saveDraft}
+                        className="rounded-sm bg-zinc-900 px-4 py-2 text-[13px] font-medium text-white hover:bg-zinc-700 dark:bg-zinc-100 dark:text-zinc-900"
+                      >
+                        {t.save}
+                      </button>
+                      {savedMsg && <span className="text-xs text-emerald-600">{t.saved}</span>}
+                    </div>
+                  </>
+                ) : (
+                  <p className="rounded-sm border border-dashed border-zinc-300 p-4 text-[13px] text-zinc-500 dark:border-zinc-700">
+                    {selected.title} — {kindLabel(selected.kind)}
+                  </p>
+                )}
+              </div>
+            </>
+          ) : (
+            <p className="p-3 text-[13px] text-zinc-500">No sources yet</p>
           )}
-        </div>
-      </aside>
+        </section>
+
+        {/* Right sidebar: quiz generator + backlinks/meta, collapsible sections */}
+        <aside className="order-4 w-full shrink-0 space-y-2 lg:w-[260px]">
+          <div className="rounded-sm border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-900/40">
+            <button
+              type="button"
+              onClick={() => setGeneratorOpen((v) => !v)}
+              aria-expanded={generatorOpen}
+              className="flex w-full items-center justify-between rounded-sm px-1 py-0.5 text-left text-[13px] font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <span>{t.generateQuiz}</span>
+              <span className="text-[10px] text-zinc-400">{generatorOpen ? "▾" : "▸"}</span>
+            </button>
+            {generatorOpen && (
+              <div className="mt-2 space-y-3 px-1 text-[13px]">
+                <fieldset>
+                  <legend className="mb-1 font-medium">{t.selectSources}</legend>
+                  {allSources.map((s) => (
+                    <label key={s.id} className="flex items-center gap-2 py-0.5">
+                      <input type="checkbox" checked={selectedSources.has(s.id)} onChange={() => toggleSource(s.id)} />
+                      <span className="truncate">{s.title}</span>
+                    </label>
+                  ))}
+                </fieldset>
+                <fieldset>
+                  <legend className="mb-1 font-medium">{t.questionTypes}</legend>
+                  {([
+                    ["mcq", t.multipleChoice],
+                    ["vf", t.trueFalse],
+                    ["fill", t.fillBlank],
+                  ] as [QuizTypeKey, string][]).map(([key, label]) => (
+                    <label key={key} className="flex items-center gap-2 py-0.5">
+                      <input
+                        type="checkbox"
+                        checked={quizTypes[key]}
+                        onChange={() => setQuizTypes((q) => ({ ...q, [key]: !q[key] }))}
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </fieldset>
+                <label className="block">
+                  <span className="mb-1 block font-medium">{t.difficulty}</span>
+                  <select
+                    value={difficulty}
+                    onChange={(e) => setDifficulty(e.target.value as typeof difficulty)}
+                    className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+                  >
+                    <option value="easy">{t.easy}</option>
+                    <option value="standard">{t.standard}</option>
+                    <option value="hard">{t.hard}</option>
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-medium">{t.focusPrompt}</span>
+                  <input
+                    placeholder={t.focusPlaceholder}
+                    className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+                  />
+                </label>
+                <Link
+                  href="/quiz/demo"
+                  className="block rounded-sm bg-blue-600 px-4 py-2 text-center font-medium text-white hover:bg-blue-500"
+                >
+                  {t.generateQuiz}: {getDemoCount(quizTypes)} {t.questions}
+                </Link>
+                <p className="text-xs text-zinc-500">{t.basedOnlyOn}</p>
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-sm border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-900/40">
+            <button
+              type="button"
+              onClick={() => setShowBacklinks((v) => !v)}
+              aria-expanded={showBacklinks}
+              className="flex w-full items-center justify-between rounded-sm px-1 py-0.5 text-left text-[13px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <span>{t.backlinks}</span>
+              <span className="text-[10px] text-zinc-400">{showBacklinks ? "▾" : "▸"}</span>
+            </button>
+            {showBacklinks && (
+              <div className="px-1 pt-1">
+                {backlinks.length === 0 ? (
+                  <p className="text-xs text-zinc-500">{t.noBacklinks}</p>
+                ) : (
+                  <ul className="space-y-1 text-[13px]">
+                    {backlinks.map((source) => (
+                      <li key={source.id}>
+                        <button
+                          type="button"
+                          onClick={() => openSource(source.id)}
+                          className="text-blue-600 hover:underline dark:text-blue-400"
+                        >
+                          {source.title}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {selected && (
+                  <div className="mt-2 space-y-0.5 border-t border-zinc-200 pt-2 text-[11px] text-zinc-500 dark:border-zinc-800">
+                    <p>
+                      {t.topics}: {selected.topicTitle}
+                    </p>
+                    <p>
+                      {kindLabel(selected.kind)} ·{" "}
+                      {selected.status === "ready" ? t.ready : t.processing}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* Status bar */}
+      <footer className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-zinc-200 py-1.5 text-[11px] text-zinc-500 dark:border-zinc-800">
+        <span className="flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-300">
+          <span
+            aria-hidden="true"
+            className="h-2 w-2 rounded-full"
+            style={{ backgroundColor: subject.color }}
+          />
+          {subject.name}
+        </span>
+        <span>
+          {subject.topics.length} {t.topics}
+        </span>
+        <span>
+          {allSources.length} {t.sources}
+        </span>
+        {selected && (
+          <span className="flex items-center gap-1.5">
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 rounded-full ${
+                selected.status === "ready" ? "bg-emerald-500" : "bg-amber-400"
+              }`}
+            />
+            {kindLabel(selected.kind)} · {selected.status === "ready" ? t.ready : t.processing}
+          </span>
+        )}
+        <span className="ml-auto flex items-center gap-3">
+          {savedMsg && <span className="text-emerald-600">{t.saved}</span>}
+        </span>
+      </footer>
     </main>
+  );
+}
+
+function RibbonIcon({ children }: { children: ReactNode }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="h-[18px] w-[18px]"
+      aria-hidden="true"
+    >
+      {children}
+    </svg>
   );
 }
 

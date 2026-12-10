@@ -5,6 +5,7 @@ import {
   requireStoredAiClient,
 } from "@/lib/ingest/ai-config";
 import { ingestTextSource, type IngestKind } from "@/lib/ingest/pipeline";
+import { normalizeTags } from "@/lib/ingest/tags";
 import { createClient } from "@/lib/supabase/server";
 
 const KINDS: IngestKind[] = ["nota", "pdf", "imagen", "examen"];
@@ -15,7 +16,7 @@ function jsonError(status: number, error: string) {
 
 /**
  * POST /api/ingest/text
- * Body: { materiaId, temaId?, title, md, kind? }
+ * Body: { materiaId, temaId?, tags?, title, md, kind? } (tags: string[])
  * Text/Markdown ingestion only (MVP): no PDF extraction in this round —
  * callers pass already-extracted markdown with kind pdf/imagen/examen.
  */
@@ -38,6 +39,11 @@ export async function POST(request: Request) {
   const title = typeof body.title === "string" ? body.title : "";
   const temaId =
     typeof body.temaId === "string" && body.temaId ? body.temaId : null;
+  const tags = Array.isArray(body.tags)
+    ? normalizeTags(body.tags)
+    : typeof body.tags === "string"
+      ? normalizeTags(body.tags)
+      : undefined;
   const kindRaw = typeof body.kind === "string" ? body.kind : "nota";
   const kind: IngestKind = (KINDS as string[]).includes(kindRaw)
     ? (kindRaw as IngestKind)
@@ -61,6 +67,7 @@ export async function POST(request: Request) {
       userId: user.id,
       materiaId,
       temaId,
+      tags,
       title: title.trim() || "Untitled",
       kind,
       md,

@@ -12,7 +12,9 @@ import {
   markFuenteError,
   type IngestKind,
 } from "@/lib/ingest/pipeline";
+import { normalizeTags } from "@/lib/ingest/tags";
 import { createClient } from "@/lib/supabase/server";
+import type { TablesInsert } from "@/lib/supabase/types";
 
 /** SPEC §14 upload limits. */
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
@@ -65,7 +67,8 @@ function looksLikeExam(text: string): boolean {
  * POST /api/ingest/upload — multipart/form-data file upload (SPEC §6).
  *
  * Fields: `file` (required, PDF or PNG/JPEG/WebP image), `materiaId`
- * (required), `temaId?`, `kind?` (`pdf`/`imagen`/`examen`; auto-detected
+ * (required), `temaId?`, `tags?` (comma-separated and/or repeated `tags`
+ * fields), `kind?` (`pdf`/`imagen`/`examen`; auto-detected
  * from the sniffed mime + filename otherwise), `title?`.
  *
  * Flow: auth → size/mime validation → insert `fuentes` row
@@ -109,6 +112,8 @@ export async function POST(request: Request) {
   const titleField =
     typeof titleRaw === "string" && titleRaw.trim() ? titleRaw.trim() : null;
   const kindRaw = form.get("kind");
+  // `tags`: comma-separated and/or repeated fields, normalized (see tags.ts).
+  const tags = normalizeTags(form.getAll("tags"));
 
   const file = form.get("file");
   if (!(file instanceof File)) {
@@ -181,6 +186,9 @@ export async function POST(request: Request) {
       user_id: user.id,
       materia_id: materiaId,
       tema_id: temaId,
+      // `tags` exists in the DB (migration 000004) but not in the generated
+      // `Database` types yet — regen types.ts to drop this cast.
+      tags,
       tipo: kind,
       titulo,
       storage_path: storagePath,
@@ -188,7 +196,7 @@ export async function POST(request: Request) {
       extracted_md: null,
       estado_ingesta: "procesando",
       error_ingesta: null,
-    })
+    } as unknown as TablesInsert<"fuentes">)
     .select("id")
     .single();
   if (insertError) {
@@ -273,6 +281,7 @@ export async function POST(request: Request) {
       userId: user.id,
       materiaId,
       temaId,
+      tags,
       kind,
       md: extracted,
       modeloEmbedding: stored.row.modelo_embedding,

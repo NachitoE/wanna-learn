@@ -15,10 +15,15 @@
  */
 
 import type { AiClient } from "../ai/client";
-import type { FuenteTipo } from "../supabase/types";
+import type {
+  FuenteTipo,
+  TablesInsert,
+  TablesUpdate,
+} from "../supabase/types";
 import { chunkMarkdown, type MarkdownChunk } from "./chunking";
 import type { DbClient } from "./db";
 import { extractWikilinks } from "./parse";
+import { normalizeTags } from "./tags";
 
 export type IngestKind = FuenteTipo; // "nota" | "pdf" | "imagen" | "examen"
 
@@ -26,6 +31,8 @@ export interface IngestTextSourceInput {
   userId: string;
   materiaId: string;
   temaId?: string | null;
+  /** Obsidian-style tags for the fuente row; normalized via `normalizeTags`. */
+  tags?: string[];
   title: string;
   kind: IngestKind;
   /** Markdown text: the note body for `nota`, already-extracted text otherwise. */
@@ -70,6 +77,8 @@ interface ProcessFuenteInput {
   userId: string;
   materiaId: string;
   temaId?: string | null;
+  /** When provided, also persist these (already normalized) tags on update. */
+  tags?: string[];
   kind: IngestKind;
   md: string;
   modeloEmbedding?: string | null;
@@ -103,11 +112,14 @@ async function chunkEmbedFuente(
   if (input.updateFuenteMd) {
     const { error: updateError } = await supabase
       .from("fuentes")
+      // `tags` exists in the DB (migration 000004_fuentes_tags) but is not
+      // in the generated `Database` types yet — regen types.ts to drop casts.
       .update({
         ...(isNota ? { md_content: md } : { extracted_md: md }),
+        ...(input.tags !== undefined ? { tags: input.tags } : {}),
         estado_ingesta: "procesando",
         error_ingesta: null,
-      })
+      } as unknown as TablesUpdate<"fuentes">)
       .eq("id", fuenteId);
     if (updateError) {
       const error = new Error(
@@ -242,13 +254,15 @@ export async function ingestTextSource(
       user_id: input.userId,
       materia_id: input.materiaId,
       tema_id: input.temaId ?? null,
+      // `tags` column: see cast note in `chunkEmbedFuente` (types regen pending).
+      tags: normalizeTags(input.tags),
       tipo: input.kind,
       titulo: input.title?.trim() ? input.title : "Untitled",
       md_content: isNota ? md : null,
       extracted_md: isNota ? null : md,
       estado_ingesta: "procesando",
       error_ingesta: null,
-    })
+    } as unknown as TablesInsert<"fuentes">)
     .select("id")
     .single();
   if (fuenteError || !fuente) {
@@ -279,6 +293,11 @@ export interface IngestUploadedSourceInput {
   materiaId?: string;
   /** Omit (undefined) to read it from the fuente row; pass null explicitly for "no tema". */
   temaId?: string | null;
+  /**
+   * Obsidian-style tags; when provided (even `[]`) they replace the row's
+   * tags on update. Omit to leave the tags stored at insert time untouched.
+   */
+  tags?: string[];
   /** Fuente tipo; read from the row when omitted. */
   kind?: IngestKind;
   /** Text already extracted from the uploaded file (see `extract.ts`). */
@@ -342,6 +361,7 @@ export async function ingestUploadedSource(
     userId,
     materiaId,
     temaId: temaId ?? null,
+    tags: input.tags !== undefined ? normalizeTags(input.tags) : undefined,
     kind,
     md,
     modeloEmbedding: input.modeloEmbedding?.trim() || undefined,

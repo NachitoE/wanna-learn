@@ -70,6 +70,62 @@ function excerpt(text: string, apiKey?: string): string {
     : clean;
 }
 
+/**
+ * Build a short, sanitized detail from a fetch() rejection.
+ *
+ * Undici wraps the real network error as `cause.cause` (sometimes deeper)
+ * of a generic TypeError("fetch failed"), e.g.
+ * `{ message: "fetch failed", cause: { code: "ECONNRESET", message: "socket hang up" } }`.
+ * Digging that chain surfaces codes such as ECONNRESET, ENOTFOUND,
+ * UND_ERR_CONNECT_TIMEOUT or TLS/certificate errors that would otherwise
+ * be swallowed by the generic "... failed." message. The result goes
+ * through `excerpt`, so the apiKey is redacted and length is capped.
+ */
+function describeFetchCause(
+  cause: unknown,
+  apiKey?: string
+): string | undefined {
+  let code: string | undefined;
+  let message: string | undefined;
+  let current: unknown = cause;
+  for (let depth = 0; depth < 5 && current != null; depth += 1) {
+    if (typeof current === "string") {
+      if (!message && current.trim()) message = current.trim();
+      break;
+    }
+    if (typeof current !== "object") break;
+    const record = current as {
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (!code && typeof record.code === "string") {
+      const candidate = record.code.trim();
+      if (/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(candidate)) {
+        code = candidate;
+      }
+    }
+    if (typeof record.message === "string" && record.message.trim()) {
+      // Deeper causes overwrite the generic outer message ("fetch failed").
+      message = record.message.trim();
+    }
+    current = record.cause;
+  }
+  const generic = new Set([
+    "fetch failed",
+    "this operation was aborted",
+    "the operation was aborted",
+    "aborterror",
+    "aborted",
+  ]);
+  const useful =
+    message && !generic.has(message.toLowerCase()) ? message : undefined;
+  const detail = code && useful ? `${code}: ${useful}` : (code ?? useful);
+  if (!detail) return undefined;
+  const clean = excerpt(detail, apiKey);
+  return clean === "" ? undefined : clean;
+}
+
 function stripCodeFence(text: string): string {
   const match = text
     .trim()
@@ -149,17 +205,20 @@ export function createAiClient(config: AiClientConfig): AiClient {
         signal: controller.signal,
       });
     } catch (cause) {
+      const detail = describeFetchCause(cause, apiKey);
       if (timedOut) {
         throw new AiProviderError(
-          `AI provider request to ${path} timed out after ${timeoutMs}ms.`,
-          { cause }
+          `AI provider request to ${path} timed out after ${timeoutMs}ms${
+            detail ? ` (${detail})` : ""
+          }.`,
+          { bodyExcerpt: detail, cause }
         );
       }
       throw new AiProviderError(
         `AI provider request to ${path} failed${
           callerSignal?.aborted ? " (aborted by caller)" : ""
-        }.`,
-        { cause }
+        }${detail ? ` (${detail})` : ""}.`,
+        { bodyExcerpt: detail, cause }
       );
     } finally {
       if (timer) clearTimeout(timer);

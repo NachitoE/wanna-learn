@@ -68,6 +68,22 @@ export function unionTags(
   return normalizeTagList(lists.flatMap((list) => normalizeTagList(list)));
 }
 
+/**
+ * Obsidian nested-tag inheritance (Tags, "Nested tags"): a filter matches
+ * the tag itself and every descendant — `inbox` matches `inbox` and
+ * `inbox/to-read`, but not `inbox2` or `unrelated/inbox`. Case-insensitive;
+ * a leading `#` on either side is optional.
+ */
+export function tagMatchesFilter(tag: string, filter: string): boolean {
+  const normalizedTag = normalizeTag(tag).replace(/^\/+|\/+$/g, "");
+  const normalizedFilter = normalizeTag(filter).replace(/^\/+|\/+$/g, "");
+  if (!normalizedTag || !normalizedFilter) return false;
+  return (
+    normalizedTag === normalizedFilter ||
+    normalizedTag.startsWith(`${normalizedFilter}/`)
+  );
+}
+
 function unquote(value: string): string {
   const v = value.trim();
   if (
@@ -182,10 +198,14 @@ export function serializeFrontmatter(meta: FrontmatterMeta, body: string): strin
 
 /**
  * `#tag` tokens in a note BODY (frontmatter excluded by the caller when
- * needed). Excludes: fenced code blocks, inline code spans, markdown
- * link targets / bare URLs, wikilink contents, and heading lines
- * (`# …`). Trailing `-`/`_` punctuation is trimmed; results are
- * normalized (lowercase, deduped, capped like the DB).
+ * needed). Charset follows Obsidian's "Tag format": Unicode letters and
+ * numbers, `_`, `-`, `/` (nesting) and commonly accepted symbols including
+ * emoji — so `#álgebra`, `#日本語` and `#🚀rocket` are tags. A tag must
+ * contain at least one non-numeric character (letter/emoji), so `#1984`
+ * is invalid while `#y1984` is valid. Excludes: fenced code blocks, inline
+ * code spans, markdown link targets / bare URLs, wikilink contents, and
+ * heading lines (`# …`). Trailing `-`/`_`/`/` punctuation is trimmed;
+ * results are normalized (lowercase, deduped, capped like the DB).
  */
 export function extractInlineTags(body: string): string[] {
   const kept: string[] = [];
@@ -207,9 +227,18 @@ export function extractInlineTags(body: string): string[] {
   const text = kept.join("\n");
   const seen = new Set<string>();
   const result: string[] = [];
-  for (const match of text.matchAll(/(?:^|[\s(])#([A-Za-z0-9][A-Za-z0-9_/-]*)/g)) {
-    const tag = normalizeTag(match[1].replace(/[-_]+$/, ""));
-    if (!tag || seen.has(tag)) continue;
+  // Unicode-aware tag token. The first char cannot be `-`/`/` (so `#- …`
+  // and `#/…` are not tags); ZWJ (U+200D), VS16 (U+FE0F) and skin-tone
+  // modifiers (U+1F3FB–U+1F3FF) keep emoji sequences in a single tag, and
+  // \p{M} keeps decomposed accents (e + U+0301) attached to their letter.
+  const tagRe =
+    /(?:^|[\s(])#([\p{L}\p{M}\p{N}\p{Extended_Pictographic}\p{Regional_Indicator}_\u{1F3FB}-\u{1F3FF}][\p{L}\p{M}\p{N}_\-/\p{Extended_Pictographic}\p{Regional_Indicator}\u200D\uFE0F\u{1F3FB}-\u{1F3FF}]*)/gu;
+  const hasNonNumeric = /[\p{L}\p{M}\p{Extended_Pictographic}\p{Regional_Indicator}]/u;
+  for (const match of text.matchAll(tagRe)) {
+    const tag = normalizeTag(match[1].replace(/[-_/]+$/, ""));
+    // Obsidian: at least one non-numeric character — rejects pure-numeric
+    // tags such as `#1984` (also `#1984-85`, `#_1984`).
+    if (!tag || !hasNonNumeric.test(tag) || seen.has(tag)) continue;
     seen.add(tag);
     result.push(tag);
     if (result.length >= MAX_TAGS) break;

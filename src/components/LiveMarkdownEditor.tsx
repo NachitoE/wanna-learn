@@ -266,6 +266,7 @@ export function LiveMarkdownEditor({
   ariaLabel,
   className = "",
   autoFocus = false,
+  hideFrontmatter = false,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -274,6 +275,17 @@ export function LiveMarkdownEditor({
   className?: string;
   /** Focus the textarea on mount (used right after creating a note). */
   autoFocus?: boolean;
+  /**
+   * When true, the leading `--- … ---` frontmatter block renders with
+   * transparent text in the backdrop (delimiters included, active line
+   * too) instead of the default dimmed-visible YAML — for when a
+   * Properties panel above the editor already shows those fields, so
+   * the YAML is not duplicated (Obsidian "Properties in document:
+   * Visible" hides the raw YAML). Colour only: glyphs keep their
+   * monospace widths, so caret math is unchanged and the block stays
+   * editable in the transparent textarea. Default false = unchanged.
+   */
+  hideFrontmatter?: boolean;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
@@ -327,7 +339,8 @@ export function LiveMarkdownEditor({
   const fenceFlags = getFenceFlags(lines);
   // Frontmatter block (leading --- … ---): rendered dimmed in the editor
   // (the `---` delimiters follow the active-line marker rule above); the
-  // primary Properties view lives outside the editor in Workspace.
+  // primary Properties view lives outside the editor in Workspace. With
+  // `hideFrontmatter`, the whole block is transparent instead (below).
   let fmCloseIndex = -1;
   if (lines[0]?.trimEnd() === "---") {
     for (let i = 1; i < lines.length; i++) {
@@ -341,6 +354,19 @@ export function LiveMarkdownEditor({
     const keyPrefix = `line-${index}`;
     const active = index === caretLine;
     const { inFence, isDelimiter } = fenceFlags[index];
+
+    // hideFrontmatter: the leading --- … --- block (delimiters included)
+    // renders fully transparent — even on the caret line — so a Properties
+    // panel above the editor is the only visible copy of the YAML. Plain
+    // text at the same monospace metrics: widths preserved, caret math
+    // unchanged, block still editable via the transparent textarea.
+    if (hideFrontmatter && fmCloseIndex >= 0 && index <= fmCloseIndex) {
+      return (
+        <div key={index} className={LINE_CLASSES}>
+          <span className="text-transparent">{line}</span>
+        </div>
+      );
+    }
 
     if (isDelimiter) {
       return (

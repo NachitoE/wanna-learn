@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useLocale } from "@/components/LocaleProvider";
@@ -48,7 +48,30 @@ interface RealQuestion {
   tipo: string;
   enunciado: string;
   opciones: string[] | null;
+  concepto: string | null;
+  chunkIds: string[];
 }
+
+/**
+ * Local hint labels (dictionaries.ts is owned elsewhere today).
+ * Keyed by useLocale().locale.
+ */
+const HINT_LABELS = {
+  en: {
+    hint: "Hint",
+    showHint: "Show hint",
+    hideHint: "Hide hint",
+    loadingHint: "Loading hint…",
+    hintUnavailable: "No hint available for this question.",
+  },
+  es: {
+    hint: "Pista",
+    showHint: "Mostrar pista",
+    hideHint: "Ocultar pista",
+    loadingHint: "Cargando pista…",
+    hintUnavailable: "Sin pista disponible para esta pregunta.",
+  },
+} as const;
 
 interface AttemptResultItem {
   preguntaId: string;
@@ -73,6 +96,30 @@ function normalizeOptions(value: unknown): string[] | null {
   return options.length > 0 ? options : null;
 }
 
+function normalizeChunkIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const ids = value
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim());
+  return [...new Set(ids)];
+}
+
+/**
+ * Short excerpt of a source chunk: its first sentence when that fits in
+ * ~240 chars, otherwise the first ~240 chars cut at a word boundary.
+ * Only the user's own source material is shown here — never the answer key.
+ */
+function chunkExcerpt(contenido: string): string {
+  const text = contenido.replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  const firstSentence = text.match(/^[^.!?]{1,240}[.!?]/)?.[0]?.trim();
+  if (firstSentence) return firstSentence;
+  if (text.length <= 240) return text;
+  const cut = text.slice(0, 240);
+  const lastSpace = cut.lastIndexOf(" ");
+  return `${(lastSpace > 120 ? cut.slice(0, lastSpace) : cut).trim()}…`;
+}
+
 function formatAnswer(value: unknown, trueLabel: string, falseLabel: string): string {
   if (value === null || value === undefined) return "";
   if (typeof value === "boolean") return value ? trueLabel : falseLabel;
@@ -88,7 +135,8 @@ function formatAnswer(value: unknown, trueLabel: string, falseLabel: string): st
  * feedback/explanation from that response.
  */
 function RealQuiz({ quizId }: { quizId: string }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
+  const hintLabels = HINT_LABELS[locale] ?? HINT_LABELS.en;
   const [questions, setQuestions] = useState<RealQuestion[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
@@ -96,6 +144,12 @@ function RealQuiz({ quizId }: { quizId: string }) {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<"login" | "generic" | null>(null);
   const [result, setResult] = useState<AttemptResponse | null>(null);
+  // Hint cache keyed by pregunta id; presence of the key means "already
+  // fetched" (the value may be "" when no hint source was available).
+  const [hints, setHints] = useState<Record<string, string>>({});
+  const [hintLoading, setHintLoading] = useState<Record<string, boolean>>({});
+  const [hintOpen, setHintOpen] = useState<Record<string, boolean>>({});
+  const fetchingHintsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     let cancelled = false;
@@ -112,7 +166,7 @@ function RealQuiz({ quizId }: { quizId: string }) {
         const supabase = createClient();
         const { data, error } = await supabase
           .from("preguntas")
-          .select("id,tipo,enunciado,opciones,orden")
+          .select("id,tipo,enunciado,opciones,orden,concepto,chunk_ids")
           .eq("quiz_id", quizId)
           .order("orden", { ascending: true });
         if (error) throw error;
@@ -121,6 +175,8 @@ function RealQuiz({ quizId }: { quizId: string }) {
           tipo: string;
           enunciado: string;
           opciones: unknown;
+          concepto: string | null;
+          chunk_ids: unknown;
         }>;
         if (!cancelled) {
           setQuestions(
@@ -129,6 +185,8 @@ function RealQuiz({ quizId }: { quizId: string }) {
               tipo: row.tipo,
               enunciado: row.enunciado,
               opciones: normalizeOptions(row.opciones),
+              concepto: typeof row.concepto === "string" ? row.concepto : null,
+              chunkIds: normalizeChunkIds(row.chunk_ids),
             })),
           );
         }
@@ -159,6 +217,53 @@ function RealQuiz({ quizId }: { quizId: string }) {
 
   const typeLabelFor = (tipo: string) =>
     tipo === "mcq" ? t.multipleChoice : tipo === "vf" ? t.trueFalse : t.fillBlank;
+
+  /**
+   * NotebookLM-style hint: shows a short excerpt of the first cited source
+   * chunk (the user's own material, fetched via the browser client under
+   * RLS) — or the question's `concepto` when no chunk is available.
+   * Never touches `respuesta_correcta` / accepted answers. Fetched once
+   * per question and cached in state; afterwards the button only toggles.
+   */
+  const toggleHint = async (question: RealQuestion) => {
+    if (hintOpen[question.id]) {
+      setHintOpen((prev) => ({ ...prev, [question.id]: false }));
+      return;
+    }
+    setHintOpen((prev) => ({ ...prev, [question.id]: true }));
+    if (question.id in hints || fetchingHintsRef.current.has(question.id)) return;
+
+    fetchingHintsRef.current.add(question.id);
+    setHintLoading((prev) => ({ ...prev, [question.id]: true }));
+    try {
+      let text = question.concepto?.trim() ?? "";
+      if (question.chunkIds.length > 0 && isSupabaseConfigured) {
+        try {
+          const supabase = createClient();
+          const { data, error } = await supabase
+            .from("chunks")
+            .select("id,contenido")
+            .in("id", question.chunkIds);
+          if (!error && data) {
+            const byId = new Map(data.map((row) => [row.id, row.contenido]));
+            for (const chunkId of question.chunkIds) {
+              const contenido = byId.get(chunkId);
+              if (typeof contenido === "string" && contenido.trim()) {
+                text = chunkExcerpt(contenido);
+                break;
+              }
+            }
+          }
+        } catch {
+          // Fall back to `concepto` below.
+        }
+      }
+      setHints((prev) => ({ ...prev, [question.id]: text }));
+    } finally {
+      fetchingHintsRef.current.delete(question.id);
+      setHintLoading((prev) => ({ ...prev, [question.id]: false }));
+    }
+  };
 
   const submit = async () => {
     if (submitting || result) return;
@@ -333,12 +438,45 @@ function RealQuiz({ quizId }: { quizId: string }) {
       </div>
 
       <div className="mt-6 space-y-6">
-        {questions.map((question, i) => (
+        {questions.map((question, i) => {
+          const answerValue = answers[question.id];
+          const isAnswered = answerValue !== undefined && answerValue !== "";
+          const isHintOpen = hintOpen[question.id] === true;
+          const hintPanelId = `hint-${question.id}`;
+          return (
           <section key={question.id}>
             <p className="text-xs text-zinc-500">
               {t.progress} {i + 1} {t.of} {questions.length} · {typeLabelFor(question.tipo)}
             </p>
             <h2 className="mt-2 text-base font-semibold">{question.enunciado}</h2>
+            {(!isAnswered || isHintOpen) && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={() => void toggleHint(question)}
+                  aria-expanded={isHintOpen}
+                  aria-controls={hintPanelId}
+                  className="text-xs font-medium text-zinc-500 underline underline-offset-2 hover:text-zinc-700 dark:hover:text-zinc-300"
+                >
+                  {isHintOpen ? hintLabels.hideHint : hintLabels.showHint}
+                </button>
+                {isHintOpen && (
+                  <div
+                    id={hintPanelId}
+                    className="mt-2 rounded-md border border-zinc-300 bg-zinc-50 p-3 text-sm text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                  >
+                    <p className="text-xs font-semibold tracking-wide text-zinc-500 uppercase">
+                      {hintLabels.hint}
+                    </p>
+                    <p className="mt-1 whitespace-pre-wrap">
+                      {hintLoading[question.id]
+                        ? hintLabels.loadingHint
+                        : hints[question.id] || hintLabels.hintUnavailable}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="mt-3 space-y-2">
               {question.tipo === "vf" ? (
                 <>
@@ -380,7 +518,8 @@ function RealQuiz({ quizId }: { quizId: string }) {
               )}
             </div>
           </section>
-        ))}
+          );
+        })}
       </div>
 
       {submitError && (

@@ -10,7 +10,7 @@ const inputClass =
   "w-full rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900";
 
 export default function LoginPage() {
-  const { t, locale } = useLocale();
+  const { t } = useLocale();
   const router = useRouter();
   const [mode, setMode] = useState<"in" | "up">("in");
   const [email, setEmail] = useState("");
@@ -42,7 +42,7 @@ export default function LoginPage() {
       options: { emailRedirectTo: `${window.location.origin}/login` },
     });
     if (resendError) setError(resendError.message);
-    else setNotice(t.checkEmail);
+    else setNotice(t.confirmationSent);
   };
 
   const switchMode = () => {
@@ -74,8 +74,10 @@ export default function LoginPage() {
         if (signInError) {
           if (signInError.message.toLowerCase().includes("not confirmed")) {
             setNeedsConfirmation(true);
+            setError(t.emailNotConfirmed);
+          } else {
+            setError(signInError.message);
           }
-          setError(signInError.message);
           return;
         }
       } else {
@@ -161,7 +163,7 @@ export default function LoginPage() {
             onClick={() => void resendConfirmation()}
             className="text-sm font-medium text-blue-600 hover:underline dark:text-blue-400"
           >
-            {locale === "es" ? "Reenviar correo de confirmación" : "Resend confirmation email"}
+            {t.resendConfirmation}
           </button>
         )}
 

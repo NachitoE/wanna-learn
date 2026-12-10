@@ -1,24 +1,154 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocale } from "@/components/LocaleProvider";
 import { LocaleSwitch } from "@/components/LocaleSwitch";
 
 const inputClass =
   "w-full rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900";
 
-export default function SettingsPage() {
-  const { t } = useLocale();
-  const [testing, setTesting] = useState(false);
-  const [result, setResult] = useState<string | null>(null);
+interface SafeAiConfig {
+  baseUrl: string | null;
+  modeloChat: string | null;
+  modeloVision: string | null;
+  modeloEmbedding: string | null;
+  embeddingDim: number | null;
+  locale: string;
+  hasApiKey: boolean;
+}
 
-  const onTest = () => {
+interface ApiErrorBody {
+  error?: string;
+}
+
+async function readJson<T>(res: Response): Promise<T | null> {
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+export default function SettingsPage() {
+  const { t, locale } = useLocale();
+
+  const [baseUrl, setBaseUrl] = useState("");
+  const [modeloChat, setModeloChat] = useState("");
+  const [modeloVision, setModeloVision] = useState("");
+  const [modeloEmbedding, setModeloEmbedding] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [hasApiKey, setHasApiKey] = useState(false);
+
+  const [unauthenticated, setUnauthenticated] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+
+  const applyConfig = (config: SafeAiConfig) => {
+    setBaseUrl(config.baseUrl ?? "");
+    setModeloChat(config.modeloChat ?? "");
+    setModeloVision(config.modeloVision ?? "");
+    setModeloEmbedding(config.modeloEmbedding ?? "");
+    setHasApiKey(config.hasApiKey);
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const res = await fetch("/api/ai-config");
+        if (cancelled) return;
+        if (res.status === 401) {
+          setUnauthenticated(true);
+          return;
+        }
+        const data = await readJson<SafeAiConfig & ApiErrorBody>(res);
+        if (cancelled) return;
+        if (!res.ok) {
+          setLoadError(data?.error ?? `Request failed (${res.status}).`);
+          return;
+        }
+        if (data) applyConfig(data);
+      } catch (error) {
+        if (!cancelled) {
+          setLoadError(error instanceof Error ? error.message : "Request failed.");
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // Load once on mount.
+  }, []);
+
+  const onSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setSaveError(null);
+    setSaved(false);
+    try {
+      const res = await fetch("/api/ai-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          baseUrl,
+          modeloChat,
+          modeloVision,
+          modeloEmbedding,
+          locale,
+          apiKey,
+        }),
+      });
+      if (res.status === 401) {
+        setUnauthenticated(true);
+        return;
+      }
+      const data = await readJson<SafeAiConfig & ApiErrorBody>(res);
+      if (!res.ok) {
+        setSaveError(data?.error ?? `Request failed (${res.status}).`);
+        return;
+      }
+      if (data) applyConfig(data);
+      setApiKey("");
+      setSaved(true);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : "Request failed.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const onTest = async () => {
     setTesting(true);
-    setResult(null);
-    window.setTimeout(() => {
+    setTestResult(null);
+    setTestError(null);
+    try {
+      const res = await fetch("/api/ai-config/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ baseUrl, modeloChat, apiKey }),
+      });
+      if (res.status === 401) {
+        setUnauthenticated(true);
+        return;
+      }
+      const data = await readJson<{ ok?: boolean; error?: string }>(res);
+      if (data?.ok) {
+        setTestResult(t.connectionOk);
+      } else {
+        setTestError(data?.error ?? `Request failed (${res.status}).`);
+      }
+    } catch (error) {
+      setTestError(error instanceof Error ? error.message : "Request failed.");
+    } finally {
       setTesting(false);
-      setResult(t.connectionOk);
-    }, 600);
+    }
   };
 
   return (
@@ -26,26 +156,62 @@ export default function SettingsPage() {
       <h1 className="text-2xl font-bold tracking-tight">{t.settingsTitle}</h1>
       <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400">{t.settingsSubtitle}</p>
 
-      <form className="mt-6 space-y-4" onSubmit={(e) => e.preventDefault()}>
+      {unauthenticated && (
+        <p className="mt-4 rounded-md border border-zinc-200 p-3 text-sm dark:border-zinc-800">
+          {t.loginTitle}: {t.loginSubtitle}
+        </p>
+      )}
+      {loadError && (
+        <p className="mt-4 text-sm text-red-600 dark:text-red-400">{loadError}</p>
+      )}
+
+      <form className="mt-6 space-y-4" onSubmit={onSave}>
         <label className="block">
           <span className="mb-1 block text-sm font-medium">{t.baseUrl}</span>
-          <input className={inputClass} placeholder="https://api.openai.com/v1" />
+          <input
+            className={inputClass}
+            placeholder="https://api.openai.com/v1"
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+          />
         </label>
         <label className="block">
           <span className="mb-1 block text-sm font-medium">{t.chatModel}</span>
-          <input className={inputClass} placeholder="gpt-4o-mini" />
+          <input
+            className={inputClass}
+            placeholder="gpt-4o-mini"
+            value={modeloChat}
+            onChange={(e) => setModeloChat(e.target.value)}
+          />
         </label>
         <label className="block">
           <span className="mb-1 block text-sm font-medium">{t.visionModel}</span>
-          <input className={inputClass} placeholder="gpt-4o-mini" />
+          <input
+            className={inputClass}
+            placeholder="gpt-4o-mini"
+            value={modeloVision}
+            onChange={(e) => setModeloVision(e.target.value)}
+          />
         </label>
         <label className="block">
           <span className="mb-1 block text-sm font-medium">{t.embeddingModel}</span>
-          <input className={inputClass} placeholder="text-embedding-3-small" />
+          <input
+            className={inputClass}
+            placeholder="text-embedding-3-small"
+            value={modeloEmbedding}
+            onChange={(e) => setModeloEmbedding(e.target.value)}
+          />
         </label>
         <label className="block">
           <span className="mb-1 block text-sm font-medium">{t.apiKey}</span>
-          <input type="password" className={inputClass} placeholder="sk-…" autoComplete="off" />
+          <input
+            type="password"
+            className={inputClass}
+            placeholder={hasApiKey ? "••••••••" : "sk-…"}
+            autoComplete="off"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+          />
         </label>
 
         <div className="flex items-center justify-between rounded-md border border-zinc-200 p-3 dark:border-zinc-800">
@@ -56,7 +222,19 @@ export default function SettingsPage() {
           <LocaleSwitch />
         </div>
 
+        {saveError && (
+          <p className="text-sm text-red-600 dark:text-red-400">{saveError}</p>
+        )}
+        {saved && <span className="block text-xs text-emerald-600">{t.saved}</span>}
+
         <div className="flex items-center gap-3">
+          <button
+            type="submit"
+            disabled={saving}
+            className="rounded-md bg-zinc-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 hover:bg-zinc-700 dark:bg-zinc-100 dark:text-zinc-900"
+          >
+            {t.save}
+          </button>
           <button
             type="button"
             onClick={onTest}
@@ -65,7 +243,14 @@ export default function SettingsPage() {
           >
             {testing ? t.testing : t.testConnection}
           </button>
-          {result && <span className="text-xs text-emerald-600">{result}</span>}
+          {testResult && (
+            <span className="text-xs text-emerald-600">{testResult}</span>
+          )}
+          {testError && (
+            <span className="text-xs text-red-600 dark:text-red-400">
+              {testError}
+            </span>
+          )}
         </div>
       </form>
     </main>

@@ -57,6 +57,11 @@ interface LocalCopy {
   testHintNetwork: string;
   testHintTokens: string;
   testHintApiKey: string;
+  testEmbeddingLabel: string;
+  testEmbeddingNote: string;
+  testEmbeddingOk: string;
+  testEmbeddingDimMismatch: string;
+  testEmbeddingNoEndpoint: string;
 }
 
 // Local labels only: dictionaries.ts is owned elsewhere, so new copy lives here.
@@ -77,6 +82,13 @@ const LOCAL_COPY: Record<"en" | "es", LocalCopy> = {
     testHintTokens:
       "That model ran out of output tokens while reasoning. Use the OpenRouter preset (gpt-4o-mini) for chat.",
     testHintApiKey: "The API key was rejected. Check the key and save again.",
+    testEmbeddingLabel: "Test embeddings",
+    testEmbeddingNote: "Sends 1 small request.",
+    testEmbeddingOk: "Embedding model OK ({dimensions} dimensions).",
+    testEmbeddingDimMismatch:
+      "This model returns {dimensions} dimensions. Wanna Learn requires 1536 — use openai/text-embedding-3-small.",
+    testEmbeddingNoEndpoint:
+      "This provider has no embeddings endpoint for that model. Use openai/text-embedding-3-small (1536 dimensions).",
   },
   es: {
     presetLabel: "Preajuste del proveedor",
@@ -94,6 +106,13 @@ const LOCAL_COPY: Record<"en" | "es", LocalCopy> = {
     testHintTokens:
       "Ese modelo se quedó sin tokens de salida mientras razonaba. Usá el preajuste de OpenRouter (gpt-4o-mini) para chat.",
     testHintApiKey: "La clave API fue rechazada. Revisá la clave y guardá de nuevo.",
+    testEmbeddingLabel: "Probar embeddings",
+    testEmbeddingNote: "Envía 1 solicitud chica.",
+    testEmbeddingOk: "Modelo de embeddings OK ({dimensions} dimensiones).",
+    testEmbeddingDimMismatch:
+      "Este modelo devuelve {dimensions} dimensiones. Wanna Learn requiere 1536 — usá openai/text-embedding-3-small.",
+    testEmbeddingNoEndpoint:
+      "Este proveedor no tiene un endpoint de embeddings para ese modelo. Usá openai/text-embedding-3-small (1536 dimensiones).",
   },
 };
 
@@ -121,6 +140,45 @@ function getTestErrorHint(error: string, copy: LocalCopy): string | null {
     return copy.testHintNetwork;
   }
   return null;
+}
+
+interface EmbeddingTestOutcome {
+  ok: boolean;
+  dimensions?: number;
+  status: number;
+  error?: string;
+}
+
+// Presentation only: pick one plain hint from the response. No extra requests.
+function getEmbeddingTestHint(
+  outcome: EmbeddingTestOutcome,
+  copy: LocalCopy,
+): string | null {
+  if (outcome.ok) return null;
+  if (typeof outcome.dimensions === "number" || outcome.status === 422) {
+    return typeof outcome.dimensions === "number"
+      ? copy.testEmbeddingDimMismatch.replace(
+          "{dimensions}",
+          String(outcome.dimensions),
+        )
+      : copy.testEmbeddingDimMismatch.replace("{dimensions} ", "");
+  }
+  const message = (outcome.error ?? "").toLowerCase();
+  if (
+    message.includes("404") ||
+    message.includes("no endpoints found")
+  ) {
+    return copy.testEmbeddingNoEndpoint;
+  }
+  if (
+    outcome.status === 401 ||
+    outcome.status === 403 ||
+    message.includes("401") ||
+    message.includes("403")
+  ) {
+    return copy.testHintApiKey;
+  }
+  return getTestErrorHint(outcome.error ?? "", copy);
 }
 
 async function readJson<T>(res: Response): Promise<T | null> {
@@ -151,6 +209,9 @@ export default function SettingsPage() {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
+  const [testingEmbedding, setTestingEmbedding] = useState(false);
+  const [embeddingOutcome, setEmbeddingOutcome] =
+    useState<EmbeddingTestOutcome | null>(null);
 
   const applyConfig = (config: SafeAiConfig) => {
     setBaseUrl(config.baseUrl ?? "");
@@ -266,7 +327,59 @@ export default function SettingsPage() {
     }
   };
 
+  // Manual only: spends exactly one provider request per click. Never called
+  // automatically (not on mount, save, or preset change). Blank apiKey means
+  // the backend falls back to the stored key, same as the test route.
+  const onTestEmbedding = async () => {
+    if (testingEmbedding) return;
+    setTestingEmbedding(true);
+    setEmbeddingOutcome(null);
+    try {
+      const res = await fetch("/api/ai-config/test-embedding", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ baseUrl, modeloEmbedding, apiKey }),
+      });
+      if (res.status === 401) {
+        setUnauthenticated(true);
+        return;
+      }
+      const data = await readJson<{
+        ok?: boolean;
+        error?: string;
+        dimensions?: number;
+        model?: string;
+      }>(res);
+      if (data?.ok) {
+        setEmbeddingOutcome({
+          ok: true,
+          dimensions: data.dimensions ?? 1536,
+          status: res.status,
+        });
+      } else {
+        setEmbeddingOutcome({
+          ok: false,
+          dimensions:
+            typeof data?.dimensions === "number" ? data.dimensions : undefined,
+          status: res.status,
+          error: data?.error ?? `Request failed (${res.status}).`,
+        });
+      }
+    } catch (error) {
+      setEmbeddingOutcome({
+        ok: false,
+        status: 0,
+        error: error instanceof Error ? error.message : "Request failed.",
+      });
+    } finally {
+      setTestingEmbedding(false);
+    }
+  };
+
   const testHint = testError ? getTestErrorHint(testError, copy) : null;
+  const embeddingHint = embeddingOutcome
+    ? getEmbeddingTestHint(embeddingOutcome, copy)
+    : null;
 
   return (
     <main className="mx-auto w-full max-w-2xl flex-1 px-4 py-8">
@@ -325,15 +438,50 @@ export default function SettingsPage() {
             onChange={(e) => setModeloVision(e.target.value)}
           />
         </label>
-        <label className="block">
-          <span className="mb-1 block text-sm font-medium">{t.embeddingModel}</span>
-          <input
-            className={inputClass}
-            placeholder="text-embedding-3-small"
-            value={modeloEmbedding}
-            onChange={(e) => setModeloEmbedding(e.target.value)}
-          />
-        </label>
+        <div>
+          <label className="block">
+            <span className="mb-1 block text-sm font-medium">{t.embeddingModel}</span>
+            <input
+              className={inputClass}
+              placeholder="text-embedding-3-small"
+              value={modeloEmbedding}
+              onChange={(e) => setModeloEmbedding(e.target.value)}
+            />
+          </label>
+          <div className="mt-2 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={onTestEmbedding}
+              disabled={testingEmbedding}
+              className="rounded-md bg-zinc-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 hover:bg-zinc-700 dark:bg-zinc-100 dark:text-zinc-900"
+            >
+              {testingEmbedding ? t.testing : copy.testEmbeddingLabel}
+            </button>
+            <span className="text-xs text-zinc-500 dark:text-zinc-400">
+              {copy.testEmbeddingNote}
+            </span>
+          </div>
+          {embeddingOutcome?.ok && (
+            <p className="mt-1 text-xs text-emerald-600">
+              {copy.testEmbeddingOk.replace(
+                "{dimensions}",
+                String(embeddingOutcome.dimensions ?? 1536),
+              )}
+            </p>
+          )}
+          {!embeddingOutcome?.ok && embeddingOutcome?.error && (
+            <div className="mt-1">
+              <p className="text-xs text-red-600 dark:text-red-400">
+                {embeddingOutcome.error}
+              </p>
+              {embeddingHint && (
+                <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
+                  {embeddingHint}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
         <label className="block">
           <span className="mb-1 block text-sm font-medium">{t.apiKey}</span>
           <input

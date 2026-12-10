@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useLocale } from "./LocaleProvider";
 import { LiveMarkdownEditor } from "./LiveMarkdownEditor";
 import { useSubjects } from "@/lib/store";
+import type { Dictionary } from "@/i18n/dictionaries";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { findBacklinks, type Source, type SourceKind } from "@/lib/mock-data";
@@ -24,12 +25,98 @@ const RIBBON_BTN =
 const RIBBON_BTN_ACTIVE =
   "bg-blue-600/15 text-blue-600 hover:bg-blue-600/20 dark:bg-blue-400/15 dark:text-blue-400 dark:hover:bg-blue-400/20";
 
+const LAST_SUBJECT_KEY = "wl-last-subject";
+
+/** Parse a tags input (comma/space separated, `#` stripped) into a clean,
+ *  deduped list. Shared by the upload config and the source meta panel. */
+function parseTagInput(value: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of value.split(/[\s,]+/)) {
+    const tag = part.trim().replace(/^#+/, "");
+    const key = tag.toLowerCase();
+    if (!tag || seen.has(key)) continue;
+    seen.add(key);
+    result.push(tag);
+  }
+  return result;
+}
+
+/** Inline `#tag` tokens in a note body (read-only, Obsidian-style).
+ *  `# Heading` does not match (space after `#`); `#tag` does. */
+function inlineTagsFromBody(body: string | undefined): string[] {
+  if (!body) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const match of body.matchAll(/(?:^|\s)#([A-Za-z0-9][A-Za-z0-9_/-]*)/g)) {
+    const tag = match[1];
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(tag);
+  }
+  return result;
+}
+
+/** Stored tags merged with inline `#tags` from the note body (body wins
+ *  for live typing when a draft is passed). Deduped case-insensitively;
+ *  stored spelling is kept first. */
+function effectiveTags(source: Source, bodyOverride?: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const push = (tag: string) => {
+    const key = tag.toLowerCase();
+    if (!tag || seen.has(key)) return;
+    seen.add(key);
+    result.push(tag);
+  };
+  for (const tag of parseTagInput((source.tags ?? []).join(", "))) push(tag);
+  for (const tag of inlineTagsFromBody(bodyOverride ?? source.body)) push(tag);
+  return result;
+}
+
+/** Explorer filter: active tag (exact, case-insensitive) + free search. */
+function sourceMatchesFilter(
+  source: Source,
+  activeTag: string | null,
+  query: string,
+): boolean {
+  if (activeTag && !effectiveTags(source).some((tag) => tag.toLowerCase() === activeTag.toLowerCase())) {
+    return false;
+  }
+  const q = query.trim().toLowerCase();
+  if (q && !source.title.toLowerCase().includes(q)) return false;
+  return true;
+}
+
+function titleFromFilename(filename: string): string {
+  const stem = filename.replace(/\.[^.]*$/, "").replace(/[_-]+/g, " ").trim();
+  return stem || filename;
+}
+
+const UPLOAD_ACCEPT = ".pdf,.png,.jpg,.jpeg,.webp";
+const UPLOAD_MIMES = ["application/pdf", "image/png", "image/jpeg", "image/webp"];
+
+function isAllowedUpload(file: File): boolean {
+  return (
+    UPLOAD_MIMES.includes(file.type) ||
+    /\.(pdf|png|jpe?g|webp)$/i.test(file.name)
+  );
+}
+
 export function Workspace() {
   const { t, locale } = useLocale();
   const router = useRouter();
   const params = useParams<{ id: string }>();
   const subjectId = params.id;
-  const { subjects, updateSourceBody } = useSubjects();
+  const {
+    subjects,
+    updateSourceBody,
+    createTopic,
+    createSourceNote,
+    updateSourceMeta,
+    refreshSubjects,
+  } = useSubjects();
   const subject = subjects.find((s) => s.id === subjectId) ?? subjects[0];
 
   const firstSource = subject?.topics.flatMap((topic) => topic.sources)[0];
@@ -55,9 +142,54 @@ export function Workspace() {
   const [openTabIds, setOpenTabIds] = useState<string[]>([]);
   const [collapsedTopics, setCollapsedTopics] = useState<Set<string>>(new Set());
   const subjectIdRef = useRef<string | null>(null);
+  // Explorer search + tag filter (Obsidian-style), create-note/topic rows.
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [noteDraftTopicId, setNoteDraftTopicId] = useState<string | null>(null);
+  const [noteTitle, setNoteTitle] = useState("");
+  const [creatingNote, setCreatingNote] = useState(false);
+  const [newTopicOpen, setNewTopicOpen] = useState(false);
+  const [topicTitle, setTopicTitle] = useState("");
+  const [creatingTopic, setCreatingTopic] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  // Source meta panel (tema + tags editing).
+  const [metaTemaId, setMetaTemaId] = useState("");
+  const [metaTagsInput, setMetaTagsInput] = useState("");
+  const [metaSaving, setMetaSaving] = useState(false);
+  const [metaSaved, setMetaSaved] = useState(false);
+  const metaSourceIdRef = useRef<string | null>(null);
+  // Upload sections are enabled only with a session (the ingest API is
+  // authenticated); anonymous users see a login hint instead.
+  const [isAuthed, setIsAuthed] = useState(false);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    let active = true;
+    const supabase = createClient();
+    void supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (active) setIsAuthed(Boolean(data.session?.user));
+      })
+      .catch(() => {
+        if (active) setIsAuthed(false);
+      });
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setIsAuthed(Boolean(session?.user));
+    });
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, []);
 
   const allSources = useMemo(
-    () => subject?.topics.flatMap((topic) => topic.sources.map((s) => ({ ...s, topicTitle: topic.title }))) ?? [],
+    () =>
+      subject?.topics.flatMap((topic) =>
+        topic.sources.map((s) => ({ ...s, topicTitle: topic.title, topicId: topic.id })),
+      ) ?? [],
     [subject],
   );
   const selected = allSources.find((s) => s.id === (selectedId ?? firstSource?.id));
@@ -72,6 +204,13 @@ export function Workspace() {
       setOpenTabIds([]);
       setSelectedId(null);
       setShowWorkspaces(false);
+      setActiveTag(null);
+      setSearchQuery("");
+      try {
+        window.localStorage.setItem(LAST_SUBJECT_KEY, subject.id);
+      } catch {
+        // storage unavailable: root redirect falls back to first subject
+      }
     }
   }, [subject]);
 
@@ -82,6 +221,17 @@ export function Workspace() {
     if (selected && draftSourceIdRef.current !== selected.id) {
       draftSourceIdRef.current = selected.id;
       setDraft(selected.body ?? "");
+    }
+  }, [selected]);
+
+  // Meta panel fields re-init per selected source (same ref guard as the
+  // draft, so saving meta/topic moves don't clobber in-progress typing).
+  useEffect(() => {
+    if (selected && metaSourceIdRef.current !== selected.id) {
+      metaSourceIdRef.current = selected.id;
+      setMetaTemaId(selected.topicId ?? "");
+      setMetaTagsInput((selected.tags ?? []).join(", "));
+      setMetaSaved(false);
     }
   }, [selected]);
 
@@ -132,6 +282,73 @@ export function Workspace() {
     updateSourceBody(subject.id, selected.id, draft ?? selected.body ?? "", subjects);
     setSavedMsg(true);
     window.setTimeout(() => setSavedMsg(false), 2500);
+  };
+
+  const toggleTagFilter = (tag: string) => {
+    setActiveTag((prev) => (prev?.toLowerCase() === tag.toLowerCase() ? null : tag));
+  };
+
+  const expandTopic = (topicId: string) => {
+    setCollapsedTopics((prev) => {
+      if (!prev.has(topicId)) return prev;
+      const next = new Set(prev);
+      next.delete(topicId);
+      return next;
+    });
+  };
+
+  const handleCreateNote = async (topicId: string) => {
+    const title = noteTitle.trim();
+    if (!title || creatingNote) return;
+    setCreatingNote(true);
+    setCreateError(null);
+    try {
+      const newId = await createSourceNote(subject.id, topicId, title);
+      if (!newId) throw new Error("createSourceNote failed");
+      await refreshSubjects().catch(() => undefined);
+      expandTopic(topicId);
+      setNoteDraftTopicId(null);
+      setNoteTitle("");
+      openSource(newId);
+    } catch {
+      setCreateError(t.createFailed);
+    } finally {
+      setCreatingNote(false);
+    }
+  };
+
+  const handleCreateTopic = async () => {
+    const title = topicTitle.trim();
+    if (!title || creatingTopic) return;
+    setCreatingTopic(true);
+    setCreateError(null);
+    try {
+      const newId = await createTopic(subject.id, title);
+      if (!newId) throw new Error("createTopic failed");
+      await refreshSubjects().catch(() => undefined);
+      if (newId) expandTopic(newId);
+      setNewTopicOpen(false);
+      setTopicTitle("");
+    } catch {
+      setCreateError(t.createFailed);
+    } finally {
+      setCreatingTopic(false);
+    }
+  };
+
+  const handleSaveMeta = async () => {
+    if (!selected || metaSaving) return;
+    setMetaSaving(true);
+    try {
+      await updateSourceMeta(subject.id, selected.id, {
+        temaId: metaTemaId || null,
+        tags: parseTagInput(metaTagsInput),
+      });
+      setMetaSaved(true);
+      window.setTimeout(() => setMetaSaved(false), 2500);
+    } finally {
+      setMetaSaving(false);
+    }
   };
 
   const requestedTotal = (Object.keys(quizTypes) as QuizTypeKey[]).reduce(
@@ -332,50 +549,241 @@ export function Workspace() {
             </p>
             <h1 className="px-1 text-sm font-semibold">{subject.name}</h1>
             <p className="mb-2 px-1 text-[11px] text-zinc-500">{t.basedOnlyOn}</p>
+
+            {/* Search + active tag filter (combined) */}
+            <label className="mb-1 block px-0.5">
+              <span className="sr-only">{t.searchSources}</span>
+              <input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t.searchSources}
+                className="w-full rounded-sm border border-zinc-300 px-2 py-1 text-[13px] dark:border-zinc-700 dark:bg-zinc-900"
+              />
+            </label>
+            {activeTag && (
+              <div className="mb-1 flex items-center gap-1.5 px-1 text-[11px] text-zinc-500">
+                <span>
+                  {t.filterByTag}: <TagChip tag={activeTag} active onClick={() => setActiveTag(null)} />
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTag(null)}
+                  className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  {t.clearFilter}
+                </button>
+              </div>
+            )}
+            {createError && (
+              <p role="alert" className="mb-1 px-1 text-[11px] text-red-600 dark:text-red-400">
+                {createError}
+              </p>
+            )}
+
             {subject.topics.map((topic) => {
-              const collapsed = collapsedTopics.has(topic.id);
+              const filtering = Boolean(activeTag || searchQuery.trim());
+              const visibleSources = topic.sources.filter((source) =>
+                sourceMatchesFilter(source, activeTag, searchQuery),
+              );
+              const creatingHere = noteDraftTopicId === topic.id;
+              if (filtering && visibleSources.length === 0 && !creatingHere) return null;
+              const collapsed = !filtering && collapsedTopics.has(topic.id);
               return (
                 <div key={topic.id} className="mb-1">
-                  <button
-                    type="button"
-                    onClick={() => toggleTopic(topic.id)}
-                    aria-expanded={!collapsed}
-                    className="flex w-full items-center gap-1 rounded-sm px-1 py-1 text-left text-[11px] font-semibold uppercase tracking-wide text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
-                  >
-                    <span className="text-[9px]">{collapsed ? "▸" : "▾"}</span>
-                    <span className="truncate">{topic.title}</span>
-                  </button>
+                  <div className="flex items-center gap-0.5 pr-0.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleTopic(topic.id)}
+                      aria-expanded={!collapsed}
+                      className="flex min-w-0 flex-1 items-center gap-1 rounded-sm px-1 py-1 text-left text-[11px] font-semibold uppercase tracking-wide text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                    >
+                      <span className="text-[9px]">{collapsed ? "▸" : "▾"}</span>
+                      <span className="truncate">{topic.title}</span>
+                    </button>
+                    <button
+                      type="button"
+                      title={`${t.newNote} — ${topic.title}`}
+                      aria-label={`${t.newNote} — ${topic.title}`}
+                      onClick={() => {
+                        expandTopic(topic.id);
+                        setCreateError(null);
+                        setNoteDraftTopicId(creatingHere ? null : topic.id);
+                        setNoteTitle("");
+                      }}
+                      className="shrink-0 rounded-sm px-1.5 py-0.5 text-[13px] leading-4 text-zinc-500 hover:bg-zinc-200 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                    >
+                      +
+                    </button>
+                  </div>
+                  {creatingHere && (
+                    <form
+                      className="mb-1 ml-2 flex items-center gap-1 pl-2"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleCreateNote(topic.id);
+                      }}
+                    >
+                      <label className="sr-only" htmlFor={`new-note-${topic.id}`}>{t.noteTitlePlaceholder}</label>
+                      <input
+                        id={`new-note-${topic.id}`}
+                        autoFocus
+                        value={noteTitle}
+                        onChange={(e) => setNoteTitle(e.target.value)}
+                        placeholder={t.noteTitlePlaceholder}
+                        disabled={creatingNote}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            setNoteDraftTopicId(null);
+                            setNoteTitle("");
+                          }
+                        }}
+                        className="min-w-0 flex-1 rounded-sm border border-zinc-300 px-1.5 py-1 text-[13px] dark:border-zinc-700 dark:bg-zinc-900"
+                      />
+                      <button
+                        type="submit"
+                        disabled={creatingNote || !noteTitle.trim()}
+                        className="shrink-0 rounded-sm bg-zinc-900 px-2 py-1 text-[12px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+                      >
+                        {t.create}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNoteDraftTopicId(null);
+                          setNoteTitle("");
+                        }}
+                        aria-label={t.cancel}
+                        className="shrink-0 rounded-sm px-1.5 py-1 text-[12px] text-zinc-500 hover:bg-zinc-200 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                      >
+                        ×
+                      </button>
+                    </form>
+                  )}
                   {!collapsed && (
                     <ul className="mb-1 ml-2 space-y-px border-l border-zinc-200 pl-2 dark:border-zinc-800">
-                      {topic.sources.map((source: Source) => (
-                        <li key={source.id}>
-                          <button
-                            type="button"
-                            onClick={() => openSource(source.id)}
-                            className={`flex w-full items-center gap-1.5 rounded-sm px-1.5 py-1 text-left text-[13px] leading-5 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
-                              selected?.id === source.id
-                                ? "bg-blue-600/10 font-medium text-blue-700 dark:bg-blue-400/10 dark:text-blue-300"
-                                : "text-zinc-700 dark:text-zinc-300"
-                            }`}
-                          >
-                            <span
-                              aria-hidden="true"
-                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                source.status === "ready" ? "bg-emerald-500" : "bg-amber-400"
+                      {visibleSources.map((source: Source) => {
+                        const tags = effectiveTags(source);
+                        return (
+                          <li key={source.id} className="py-px">
+                            <button
+                              type="button"
+                              onClick={() => openSource(source.id)}
+                              className={`flex w-full items-center gap-1.5 rounded-sm px-1.5 py-1 text-left text-[13px] leading-5 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
+                                selected?.id === source.id
+                                  ? "bg-blue-600/10 font-medium text-blue-700 dark:bg-blue-400/10 dark:text-blue-300"
+                                  : "text-zinc-700 dark:text-zinc-300"
                               }`}
-                            />
-                            <span className="shrink-0 text-[10px] text-zinc-400">
-                              {kindLabel(source.kind)}
-                            </span>
-                            <span className="truncate">{source.title}</span>
-                          </button>
-                        </li>
-                      ))}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  source.status === "ready" ? "bg-emerald-500" : "bg-amber-400"
+                                }`}
+                              />
+                              <span className="shrink-0 text-[10px] text-zinc-400">
+                                {kindLabel(source.kind)}
+                              </span>
+                              <span className="truncate">{source.title}</span>
+                            </button>
+                            {tags.length > 0 && (
+                              <div className="flex flex-wrap gap-1 px-1.5 pb-0.5 pt-px">
+                                {tags.map((tag) => (
+                                  <TagChip
+                                    key={tag.toLowerCase()}
+                                    tag={tag}
+                                    active={activeTag?.toLowerCase() === tag.toLowerCase()}
+                                    onClick={() => toggleTagFilter(tag)}
+                                  />
+                                ))}
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </div>
               );
             })}
+
+            {/* New topic */}
+            {newTopicOpen ? (
+              <form
+                className="mb-1 flex items-center gap-1"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleCreateTopic();
+                }}
+              >
+                <label className="sr-only" htmlFor="new-topic-title">{t.topicTitlePlaceholder}</label>
+                <input
+                  id="new-topic-title"
+                  autoFocus
+                  value={topicTitle}
+                  onChange={(e) => setTopicTitle(e.target.value)}
+                  placeholder={t.topicTitlePlaceholder}
+                  disabled={creatingTopic}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setNewTopicOpen(false);
+                      setTopicTitle("");
+                    }
+                  }}
+                  className="min-w-0 flex-1 rounded-sm border border-zinc-300 px-1.5 py-1 text-[13px] dark:border-zinc-700 dark:bg-zinc-900"
+                />
+                <button
+                  type="submit"
+                  disabled={creatingTopic || !topicTitle.trim()}
+                  className="shrink-0 rounded-sm bg-zinc-900 px-2 py-1 text-[12px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+                >
+                  {t.create}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewTopicOpen(false);
+                    setTopicTitle("");
+                  }}
+                  aria-label={t.cancel}
+                  className="shrink-0 rounded-sm px-1.5 py-1 text-[12px] text-zinc-500 hover:bg-zinc-200 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                >
+                  ×
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateError(null);
+                  setNewTopicOpen(true);
+                }}
+                className="mb-1 w-full rounded-sm px-1.5 py-1 text-left text-[12px] font-medium text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              >
+                + {t.newTopic}
+              </button>
+            )}
+
+            {/* Upload sections (collapsible, Obsidian-style) */}
+            <UploadSection
+              preset="exam"
+              title={t.examsSection}
+              subjectId={subject.id}
+              topics={subject.topics}
+              isAuthed={isAuthed}
+              t={t}
+              refreshSubjects={refreshSubjects}
+              onUploaded={(id) => openSource(id)}
+            />
+            <UploadSection
+              preset="pdfs"
+              title={t.pdfsSection}
+              subjectId={subject.id}
+              topics={subject.topics}
+              isAuthed={isAuthed}
+              t={t}
+              refreshSubjects={refreshSubjects}
+              onUploaded={(id) => openSource(id)}
+            />
           </aside>
         )}
 
@@ -421,11 +829,19 @@ export function Workspace() {
               </div>
 
               <div className="p-3">
-                <div className="mb-3 flex items-center gap-2">
+                <div className="mb-3 flex flex-wrap items-center gap-2">
                   <h2 className="text-sm font-semibold">{selected.title}</h2>
                   <span className="rounded-full bg-zinc-200/70 px-2 py-0.5 text-[11px] dark:bg-zinc-800">
                     {kindLabel(selected.kind)} · {selected.status === "ready" ? t.ready : t.processing}
                   </span>
+                  {effectiveTags(selected, selected.kind === "note" ? draft ?? undefined : undefined).map((tag) => (
+                    <TagChip
+                      key={tag.toLowerCase()}
+                      tag={tag}
+                      active={activeTag?.toLowerCase() === tag.toLowerCase()}
+                      onClick={() => toggleTagFilter(tag)}
+                    />
+                  ))}
                 </div>
 
                 {selected.kind === "note" ? (
@@ -455,7 +871,7 @@ export function Workspace() {
               </div>
             </>
           ) : (
-            <p className="p-3 text-[13px] text-zinc-500">No sources yet</p>
+            <p className="p-3 text-[13px] text-zinc-500">{t.noSourcesYet}</p>
           )}
         </section>
 
@@ -576,6 +992,69 @@ export function Workspace() {
             )}
           </div>
 
+          {/* Source meta: tema assignment + tags (Obsidian properties-style) */}
+          {selected && (
+            <div className="rounded-sm border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-900/40">
+              <p className="px-1 py-0.5 text-[13px] font-semibold">{t.sourceMeta}</p>
+              <div className="mt-2 space-y-2 px-1 text-[13px]">
+                <label className="block">
+                  <span className="mb-1 block font-medium">{t.uploadTopicLabel}</span>
+                  <select
+                    value={metaTemaId}
+                    onChange={(e) => setMetaTemaId(e.target.value)}
+                    className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+                  >
+                    <option value="">{t.noTopic}</option>
+                    {subject.topics.map((topic) => (
+                      <option key={topic.id} value={topic.id}>
+                        {topic.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-medium">{t.tagsLabel}</span>
+                  <input
+                    value={metaTagsInput}
+                    onChange={(e) => setMetaTagsInput(e.target.value)}
+                    placeholder={t.uploadTagsPlaceholder}
+                    className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+                  />
+                </label>
+                {selected.kind === "note" &&
+                  inlineTagsFromBody(draft ?? selected.body).length > 0 && (
+                    <div>
+                      <p className="mb-1 text-[11px] text-zinc-500">
+                        {t.tagsLabel} · {t.tagsFromNote}
+                      </p>
+                      <div className="flex flex-wrap gap-1">
+                        {inlineTagsFromBody(draft ?? selected.body).map((tag) => (
+                          <span
+                            key={tag.toLowerCase()}
+                            className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400"
+                            title={`${t.tagsFromNote}: #${tag}`}
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveMeta()}
+                    disabled={metaSaving}
+                    className="rounded-sm bg-zinc-900 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+                  >
+                    {t.save}
+                  </button>
+                  {metaSaved && <span className="text-xs text-emerald-600">{t.saved}</span>}
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="rounded-sm border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-900/40">
             <button
               type="button"
@@ -654,6 +1133,264 @@ export function Workspace() {
         </span>
       </footer>
     </main>
+  );
+}
+
+function TagChip({
+  tag,
+  active,
+  onClick,
+}: {
+  tag: string;
+  active?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={Boolean(active)}
+      title={`#${tag}`}
+      className={`rounded-full px-2 py-0.5 text-[11px] leading-4 transition-colors ${
+        active
+          ? "bg-blue-600 font-medium text-white hover:bg-blue-500 dark:bg-blue-400 dark:text-zinc-950"
+          : "bg-blue-600/10 text-blue-700 hover:bg-blue-600/20 dark:bg-blue-400/10 dark:text-blue-300 dark:hover:bg-blue-400/20"
+      }`}
+    >
+      #{tag}
+    </button>
+  );
+}
+
+type UploadPreset = "exam" | "pdfs";
+
+/**
+ * Collapsible upload section (Obsidian-style sidebar area). Exams preset
+ * forces `kind=examen`; PDFs preset lets the backend auto-detect
+ * pdf/imagen from the sniffed mime. Config (tema, tags, title) is set
+ * BEFORE sending; the file itself is picked via drag-drop or input.
+ */
+function UploadSection({
+  preset,
+  title,
+  subjectId,
+  topics,
+  isAuthed,
+  t,
+  refreshSubjects,
+  onUploaded,
+}: {
+  preset: UploadPreset;
+  title: string;
+  subjectId: string;
+  topics: { id: string; title: string }[];
+  isAuthed: boolean;
+  t: Dictionary;
+  refreshSubjects: () => Promise<unknown>;
+  onUploaded: (sourceId: string) => void;
+}) {
+  const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const inputId = `upload-${preset}-${reactId}`;
+  const [open, setOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+  const [uploadTitle, setUploadTitle] = useState("");
+  const [temaId, setTemaId] = useState("");
+  const [tagsInput, setTagsInput] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [aiBlocked, setAiBlocked] = useState(false);
+
+  const pickFile = (candidate: File | undefined) => {
+    if (!candidate) return;
+    setError(null);
+    setAiBlocked(false);
+    if (!isAllowedUpload(candidate)) {
+      setError(t.uploadUnsupported);
+      return;
+    }
+    setFile(candidate);
+    setUploadTitle(titleFromFilename(candidate.name));
+  };
+
+  const handleUpload = async () => {
+    if (!file || uploading) return;
+    setUploading(true);
+    setError(null);
+    setAiBlocked(false);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("materiaId", subjectId);
+      if (temaId && isUuid(temaId)) form.append("temaId", temaId);
+      if (preset === "exam") form.append("kind", "examen");
+      const cleanTitle = uploadTitle.trim();
+      if (cleanTitle) form.append("title", cleanTitle);
+      const tags = parseTagInput(tagsInput);
+      if (tags.length > 0) form.append("tags", tags.join(","));
+
+      const res = await fetch("/api/ingest/upload", { method: "POST", body: form });
+      let data: { fuenteId?: string; error?: string } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        // non-JSON body: status mapping below still applies
+      }
+
+      if (res.status === 201 && data.fuenteId) {
+        await refreshSubjects().catch(() => undefined);
+        onUploaded(data.fuenteId);
+        setFile(null);
+        setUploadTitle("");
+        setTagsInput("");
+        return;
+      }
+      if (res.status === 401) {
+        setError(t.loginRequired);
+        return;
+      }
+      if (res.status === 503) {
+        setAiBlocked(true);
+        setError(data.error ?? t.uploadAiHelp);
+        return;
+      }
+      setError(data.error ?? t.uploadFailed);
+    } catch {
+      setError(t.uploadFailed);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div className="mb-1 rounded-sm border border-zinc-200 dark:border-zinc-800">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-[12px] font-semibold uppercase tracking-wide text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+      >
+        <span>{title}</span>
+        <span className="text-[10px] text-zinc-400">{open ? "▾" : "▸"}</span>
+      </button>
+      {open && (
+        <div className="space-y-2 px-2 pb-2 pt-1 text-[13px]">
+          {!isAuthed ? (
+            <p className="text-zinc-500">
+              {t.uploadLoginHint}{" "}
+              <Link href="/login" className="font-medium text-blue-600 hover:underline dark:text-blue-400">
+                {t.login}
+              </Link>
+            </p>
+          ) : (
+            <>
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  pickFile(e.dataTransfer.files?.[0]);
+                }}
+                className={`rounded-sm border border-dashed p-3 text-center text-[12px] ${
+                  dragOver
+                    ? "border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-400 dark:bg-blue-950 dark:text-blue-200"
+                    : "border-zinc-300 text-zinc-500 dark:border-zinc-700 dark:text-zinc-400"
+                }`}
+              >
+                <label htmlFor={inputId} className="block cursor-pointer font-medium">
+                  {t.uploadDrop}
+                </label>
+                <input
+                  id={inputId}
+                  type="file"
+                  accept={UPLOAD_ACCEPT}
+                  className="sr-only"
+                  disabled={uploading}
+                  onChange={(e) => {
+                    pickFile(e.target.files?.[0]);
+                    e.target.value = "";
+                  }}
+                />
+                {file && <p className="mt-1 truncate font-medium text-zinc-700 dark:text-zinc-200">{file.name}</p>}
+              </div>
+
+              {/* Config BEFORE upload: tema/unit, tags, title. */}
+              <label className="block">
+                <span className="mb-1 block text-[11px] font-medium text-zinc-500">{t.uploadTopicLabel}</span>
+                <select
+                  value={temaId}
+                  onChange={(e) => setTemaId(e.target.value)}
+                  disabled={uploading}
+                  className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+                >
+                  <option value="">{t.noTopic}</option>
+                  {topics.map((topic) => (
+                    <option key={topic.id} value={topic.id}>
+                      {topic.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-[11px] font-medium text-zinc-500">{t.uploadTagsLabel}</span>
+                <input
+                  value={tagsInput}
+                  onChange={(e) => setTagsInput(e.target.value)}
+                  placeholder={t.uploadTagsPlaceholder}
+                  disabled={uploading}
+                  className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-[11px] font-medium text-zinc-500">{t.uploadTitleLabel}</span>
+                <input
+                  value={uploadTitle}
+                  onChange={(e) => setUploadTitle(e.target.value)}
+                  placeholder={file ? titleFromFilename(file.name) : t.uploadTitleLabel}
+                  disabled={uploading || !file}
+                  className="w-full rounded-sm border border-zinc-300 px-2 py-1.5 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                />
+              </label>
+
+              <button
+                type="button"
+                onClick={() => void handleUpload()}
+                disabled={!file || uploading}
+                className="w-full rounded-sm bg-blue-600 px-3 py-2 text-center text-[13px] font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+              >
+                {uploading ? t.uploading : t.uploadFile}
+              </button>
+
+              {uploading && (
+                <p className="text-center text-[11px] text-zinc-500" role="status">
+                  {t.uploading} {file?.name ?? ""}
+                </p>
+              )}
+              {error && (
+                <div
+                  role="alert"
+                  className="rounded-sm border border-red-300 bg-red-50 p-2 text-xs text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200"
+                >
+                  <p>{error}</p>
+                  {aiBlocked && (
+                    <>
+                      <p className="mt-1">{t.uploadAiHelp}</p>
+                      <Link href="/settings" className="mt-1 inline-block font-medium underline">
+                        {t.settings}
+                      </Link>
+                    </>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

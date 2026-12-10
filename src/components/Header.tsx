@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useLocale } from "./LocaleProvider";
 import { LocaleSwitch } from "./LocaleSwitch";
 import { createClient } from "@/lib/supabase/client";
@@ -11,6 +11,7 @@ import { isSupabaseConfigured } from "@/lib/supabase/env";
 export function Header() {
   const { t } = useLocale();
   const router = useRouter();
+  const pathname = usePathname();
   const [userEmail, setUserEmail] = useState<string | null>(null);
 
   useEffect(() => {
@@ -40,6 +41,11 @@ export function Header() {
     };
   }, []);
 
+  // Inside a subject workspace the ribbon replaces the global header:
+  // the workspace is edge-to-edge Obsidian-like. Header stays on
+  // /, /login, /settings, /quiz, patterns, etc.
+  if (pathname?.startsWith("/subjects/")) return null;
+
   const handleSignOut = async () => {
     if (!isSupabaseConfigured) return;
     try {
@@ -56,7 +62,6 @@ export function Header() {
       <div className="mx-auto flex max-w-6xl items-center gap-4 px-4 py-3">
         <Link href="/" className="flex items-baseline gap-2">
           <span className="text-lg font-bold tracking-tight">{t.appName}</span>
-          <span className="hidden text-xs text-zinc-500 sm:inline">{t.tagline}</span>
         </Link>
         <nav className="ml-auto flex items-center gap-3 text-sm">
           <Link href="/" className="hover:underline">{t.subjects}</Link>

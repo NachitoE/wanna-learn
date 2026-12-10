@@ -9,6 +9,8 @@ export interface Source {
   title: string;
   body?: string;
   status: "ready" | "processing";
+  /** Stored tags (`fuentes.tags`, Obsidian-style `#tag`); undefined when none. */
+  tags?: string[];
 }
 
 export interface Topic {

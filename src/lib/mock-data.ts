@@ -1,4 +1,5 @@
 import type { Locale } from "@/i18n/dictionaries";
+import { getNoteAliases } from "@/lib/md/frontmatter";
 
 /** Shapes mirror SPEC §4 (Supabase tables) so the backend can slot in later. */
 export type SourceKind = "note" | "pdf" | "image" | "exam";
@@ -193,16 +194,77 @@ export function normalizeTitle(title: string): string {
     .toLowerCase();
 }
 
-export function findBacklinks(subject: Subject, sourceTitle: string): Source[] {
-  const target = normalizeTitle(sourceTitle);
+/** Aliases of a source, matched with the same title normalization. */
+function normalizedAliases(source: Source): string[] {
+  return getNoteAliases(source)
+    .map((alias) => normalizeTitle(alias))
+    .filter(Boolean);
+}
+
+function findBacklinksInternal(
+  subject: Subject,
+  acceptedTargets: ReadonlySet<string>,
+  exclude: (source: Source) => boolean,
+): Source[] {
   const result: Source[] = [];
   for (const topic of subject.topics) {
     for (const source of topic.sources) {
       if (source.kind !== "note" || !source.body) continue;
-      if (normalizeTitle(source.title) === target) continue;
-      const links = [...source.body.matchAll(/\[\[([^\]]+)\]\]/g)].map((m) => normalizeTitle(m[1]));
-      if (links.includes(target)) result.push(source);
+      if (exclude(source)) continue;
+      // Strip display text (`[[Note|text]]`) and heading anchors
+      // (`[[Note#Heading]]`) so only the link target is compared.
+      const links = [...source.body.matchAll(/\[\[([^\]]+)\]\]/g)].map((m) =>
+        normalizeTitle(m[1].split("|")[0].split("#")[0]),
+      );
+      if (links.some((link) => link && acceptedTargets.has(link))) {
+        result.push(source);
+      }
     }
   }
   return result;
+}
+
+/**
+ * Alias-aware backlinks: a wikilink to the target note's title OR to any
+ * of its frontmatter `aliases` (normalized compare) counts. E.g. with
+ * note "Meetings" declaring alias `daily`, `[[daily]]` is a backlink
+ * to "Meetings". The target note itself (and, for
+ * `findBacklinksForSource`, the same source id) is excluded.
+ */
+export function findBacklinks(subject: Subject, sourceTitle: string): Source[] {
+  const target = normalizeTitle(sourceTitle);
+  if (!target) return [];
+  const accepted = new Set<string>([target]);
+  for (const topic of subject.topics) {
+    for (const source of topic.sources) {
+      if (normalizeTitle(source.title) !== target) continue;
+      for (const alias of normalizedAliases(source)) accepted.add(alias);
+    }
+  }
+  return findBacklinksInternal(subject, accepted, (source) =>
+    Boolean(normalizeTitle(source.title) === target),
+  );
+}
+
+/**
+ * Convenience wrapper around `findBacklinks` for callers (e.g. Workspace)
+ * that already hold the target `Source`: its own frontmatter aliases are
+ * honored even if that exact source is not (yet) part of `subject`.
+ */
+export function findBacklinksForSource(subject: Subject, source: Source): Source[] {
+  const target = source?.title ? normalizeTitle(source.title) : "";
+  if (!target) return [];
+  const accepted = new Set<string>([target, ...normalizedAliases(source)]);
+  for (const topic of subject.topics) {
+    for (const candidate of topic.sources) {
+      if (normalizeTitle(candidate.title) !== target) continue;
+      for (const alias of normalizedAliases(candidate)) accepted.add(alias);
+    }
+  }
+  return findBacklinksInternal(
+    subject,
+    accepted,
+    (candidate) =>
+      candidate.id === source.id || normalizeTitle(candidate.title) === target,
+  );
 }

@@ -164,6 +164,59 @@ export function parseFrontmatter(md: string): {
   return { meta, body, hasFrontmatter: true };
 }
 
+/** Normalize a single alias: trim, unquote, lowercase (matching form). */
+export function normalizeAlias(raw: string): string {
+  return unquote(raw.trim()).trim().toLowerCase();
+}
+
+/**
+ * Normalize any alias-ish input (array, comma string, scalar, unknown)
+ * into a deduped lowercase `string[]` (like `extractInlineTags`).
+ * Aliases may contain spaces, so a comma string splits on commas only
+ * (never on whitespace); array items are not comma-split (block-list
+ * entries are already separate items).
+ */
+export function normalizeAliasList(input: unknown): string[] {
+  const items: string[] = [];
+  if (Array.isArray(input)) {
+    for (const item of input) if (typeof item === "string") items.push(item);
+  } else if (typeof input === "string") {
+    items.push(...input.split(","));
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of items) {
+    const alias = normalizeAlias(item);
+    if (!alias || seen.has(alias)) continue;
+    seen.add(alias);
+    result.push(alias);
+  }
+  return result;
+}
+
+/**
+ * Aliases declared in a note's frontmatter (`aliases:`, Obsidian's
+ * default List property), normalized to lowercase. Supports every form
+ * `parseFrontmatter` accepts: YAML block list (`- item` per line),
+ * inline list (`aliases: [a, b]`), comma string (`aliases: a, b`)
+ * and scalar (`aliases: a`). Key lookup is case-insensitive.
+ */
+export function parseAliases(md: string): string[] {
+  if (!md) return [];
+  const { meta } = parseFrontmatter(md);
+  const raw =
+    meta.aliases ??
+    Object.entries(meta).find(([key]) => key.toLowerCase() === "aliases")?.[1];
+  return normalizeAliasList(raw);
+}
+
+/** Aliases of a source-ish object whose `body` holds full note markdown. */
+export function getNoteAliases(source: {
+  body?: string | null;
+}): string[] {
+  return source?.body ? parseAliases(source.body) : [];
+}
+
 function formatScalar(value: string): string {
   const needsQuotes =
     value !== value.trim() ||
@@ -203,9 +256,12 @@ export function serializeFrontmatter(meta: FrontmatterMeta, body: string): strin
  * emoji — so `#álgebra`, `#日本語` and `#🚀rocket` are tags. A tag must
  * contain at least one non-numeric character (letter/emoji), so `#1984`
  * is invalid while `#y1984` is valid. Excludes: fenced code blocks, inline
- * code spans, markdown link targets / bare URLs, wikilink contents, and
- * heading lines (`# …`). Trailing `-`/`_`/`/` punctuation is trimmed;
- * results are normalized (lowercase, deduped, capped like the DB).
+ * code spans, markdown link targets / bare URLs, and wikilink contents.
+ * Heading lines are NOT excluded: per spec §2 (docs/obsidian-frontmatter-
+ * spec.md), official Obsidian docs define tags by token, not by block
+ * context, and do not exclude headings or lists. Trailing `-`/`_`/`/`
+ * punctuation is trimmed; results are normalized (lowercase, deduped,
+ * capped like the DB).
  */
 export function extractInlineTags(body: string): string[] {
   const kept: string[] = [];
@@ -216,7 +272,6 @@ export function extractInlineTags(body: string): string[] {
       continue;
     }
     if (inFence) continue;
-    if (/^\s{0,3}#{1,6}(\s|$)/.test(line)) continue; // heading line
     let cleaned = line;
     cleaned = cleaned.replace(/\[\[[^\]]*\]\]/g, " "); // wikilinks
     cleaned = cleaned.replace(/\]\([^)\n]*\)/g, "]()"); // link targets

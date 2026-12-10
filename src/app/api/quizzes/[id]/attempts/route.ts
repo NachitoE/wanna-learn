@@ -7,7 +7,12 @@ import {
   gradeFillHybrid,
   type GradeResult,
 } from "@/lib/quiz/grading";
-import type { Json, MetodoCorreccion, PreguntaRow } from "@/lib/supabase/types";
+import type {
+  Json,
+  MetodoCorreccion,
+  PreguntaRow,
+  TablesInsert,
+} from "@/lib/supabase/types";
 import { createClient } from "@/lib/supabase/server";
 
 function jsonError(status: number, error: string) {
@@ -37,14 +42,119 @@ function parseAnswers(body: Record<string, unknown>): AnswerInput[] | null {
   return out;
 }
 
+interface ExistingIntento {
+  id: string;
+  quiz_id: string;
+  puntaje_pct: number | null;
+}
+
+interface StoredRespuestaRow {
+  pregunta_id: string;
+  respuesta_usuario: Json | null;
+  es_correcta: boolean | null;
+  metodo_correccion: string | null;
+  feedback: string | null;
+  concepto: string | null;
+}
+
+// A concurrent first request may insert the intento before its respuestas;
+// poll briefly so a deduplicated retry never receives empty results.
+const IDEMPOTENCY_POLL_ATTEMPTS = 3;
+const IDEMPOTENCY_POLL_MS = 200;
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function findIntentoByIdempotencyKey(
+  db: DbClient,
+  userId: string,
+  idempotencyKey: string
+): Promise<{ intento: ExistingIntento | null; error: string | null }> {
+  const { data, error } = await db
+    .from("intentos")
+    .select("id, quiz_id, puntaje_pct")
+    .eq("user_id", userId)
+    // Column added by 20261010000006; generated types predate it.
+    .eq("idempotency_key" as never, idempotencyKey)
+    .maybeSingle();
+  if (error) return { intento: null, error: error.message };
+  return { intento: (data as ExistingIntento | null) ?? null, error: null };
+}
+
+/**
+ * Rebuilds the exact response shape of a fresh insert from the persisted
+ * intento + respuestas (preguntas supply explicacion/respuestaCorrecta),
+ * flagged `deduplicated: true`. Inserts nothing.
+ */
+
+async function buildDeduplicatedResponse(
+  db: DbClient,
+  userId: string,
+  intento: ExistingIntento,
+  preguntas: PreguntaRow[]
+) {
+  let rows: StoredRespuestaRow[] = [];
+  for (let attempt = 0; attempt < IDEMPOTENCY_POLL_ATTEMPTS; attempt++) {
+    const { data, error } = await db
+      .from("respuestas_intento")
+      .select(
+        "pregunta_id, respuesta_usuario, es_correcta, metodo_correccion, feedback, concepto"
+      )
+      .eq("intento_id", intento.id)
+      .eq("user_id", userId);
+    rows = (data ?? []) as StoredRespuestaRow[];
+    if (error || rows.length >= preguntas.length) break;
+    if (attempt < IDEMPOTENCY_POLL_ATTEMPTS - 1) await sleep(IDEMPOTENCY_POLL_MS);
+  }
+
+  const byPreguntaId = new Map(rows.map((r) => [r.pregunta_id, r]));
+  const results = preguntas.map((pregunta) => {
+    const row = byPreguntaId.get(pregunta.id);
+    const correct = row?.es_correcta ?? false;
+    const metodo = row?.metodo_correccion === "ia" ? "ia" : "regla";
+    return {
+      preguntaId: pregunta.id,
+      correct,
+      esCorrecta: correct,
+      method: metodo,
+      metodo,
+      feedback: row?.feedback ?? null,
+      concepto: row?.concepto ?? pregunta.concepto,
+      explicacion: pregunta.explicacion,
+      respuestaCorrecta: pregunta.respuesta_correcta,
+      userAnswer: row?.respuesta_usuario ?? null,
+    };
+  });
+
+  const correctCount = results.filter((r) => r.correct).length;
+  const scorePct =
+    intento.puntaje_pct != null
+      ? Number(intento.puntaje_pct)
+      : Math.round((correctCount / results.length) * 10000) / 100;
+
+  return {
+    ok: true as const,
+    intentoId: intento.id,
+    scorePct,
+    results,
+    deduplicated: true as const,
+  };
+}
+
 /**
  * POST /api/quizzes/[id]/attempts
- * Body: { answers: [{ preguntaId, answer }] }
+ * Body: { answers: [{ preguntaId, answer }], idempotencyKey?: string }
  *
  * Grading (SPEC §9): mcq/vf exact by rules; fill hybrid (normalized rules
  * first, BYOK judge as fallback when configured). Persists the intento,
  * every respuesta_intento (metodo `regla|ia`; `exacta` maps to `regla`) and
  * one `errores` row (origen `quiz`) per wrong answer.
+ *
+ * Idempotency: when `idempotencyKey` is provided, an existing intento for
+ * (user_id, key) is returned as-is (`deduplicated: true`, HTTP 200) without
+ * grading or inserting again — a lost response plus a manual retry, or a double-tab,
+ * must not double-count errores. No key = legacy behavior (always inserts).
  */
 export async function POST(
   request: Request,
@@ -71,6 +181,19 @@ export async function POST(
   const answers = parseAnswers(body);
   if (!answers) return jsonError(400, "answers array is required");
 
+  const rawIdempotencyKey = body.idempotencyKey;
+  let idempotencyKey: string | null = null;
+  if (rawIdempotencyKey !== undefined && rawIdempotencyKey !== null) {
+    if (typeof rawIdempotencyKey !== "string") {
+      return jsonError(400, "idempotencyKey must be a string");
+    }
+    const trimmed = rawIdempotencyKey.trim();
+    if (trimmed.length > 128) {
+      return jsonError(400, "idempotencyKey is too long");
+    }
+    idempotencyKey = trimmed.length > 0 ? trimmed : null;
+  }
+
   const { data: quiz, error: quizError } = await db
     .from("quizzes")
     .select("id, materia_id, idioma")
@@ -87,6 +210,33 @@ export async function POST(
   if (preguntasError) return jsonError(500, preguntasError.message);
   if (!preguntas || preguntas.length === 0) {
     return jsonError(400, "quiz has no questions");
+  }
+
+  // Dedupe first: a retry with the same key returns the stored attempt
+  // without grading (no AI-judge cost) or inserting anything new.
+  if (idempotencyKey) {
+    const { intento: existing, error: existingError } =
+      await findIntentoByIdempotencyKey(db, user.id, idempotencyKey);
+    if (existingError) {
+      return jsonError(500, `failed to look up attempt: ${existingError}`);
+    }
+    if (existing) {
+      if (existing.quiz_id !== quizId) {
+        return jsonError(
+          409,
+          "idempotencyKey already used for a different quiz"
+        );
+      }
+      return NextResponse.json(
+        await buildDeduplicatedResponse(
+          db,
+          user.id,
+          existing,
+          preguntas as PreguntaRow[]
+        ),
+        { status: 200 }
+      );
+    }
   }
 
   const locale = quiz.idioma === "es" ? "es" : "en";
@@ -141,18 +291,49 @@ export async function POST(
     Math.round((correctCount / graded.length) * 10000) / 100;
 
   const now = new Date().toISOString();
+  const intentoInsert = {
+    quiz_id: quizId,
+    user_id: user.id,
+    puntaje_pct: scorePct,
+    iniciado_en: now,
+    finalizado_en: now,
+    ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+  };
   const { data: intento, error: intentoError } = await db
     .from("intentos")
-    .insert({
-      quiz_id: quizId,
-      user_id: user.id,
-      puntaje_pct: scorePct,
-      iniciado_en: now,
-      finalizado_en: now,
-    })
+    // Cast: generated Insert types predate idempotency_key (20261010000006).
+    .insert(intentoInsert as unknown as TablesInsert<"intentos">)
     .select("id")
     .single();
   if (intentoError || !intento) {
+    // Lost the race against a concurrent retry with the same key: refetch
+    // the winner and return it deduplicated instead of erroring.
+    const isUniqueViolation =
+      intentoError?.code === "23505" ||
+      intentoError?.message?.includes(
+        "intentos_user_idempotency_key_unique"
+      ) === true;
+    if (idempotencyKey && isUniqueViolation) {
+      const { intento: existing, error: existingError } =
+        await findIntentoByIdempotencyKey(db, user.id, idempotencyKey);
+      if (!existingError && existing) {
+        if (existing.quiz_id !== quizId) {
+          return jsonError(
+            409,
+            "idempotencyKey already used for a different quiz"
+          );
+        }
+        return NextResponse.json(
+          await buildDeduplicatedResponse(
+            db,
+            user.id,
+            existing,
+            preguntas as PreguntaRow[]
+          ),
+          { status: 200 }
+        );
+      }
+    }
     return jsonError(
       500,
       `failed to create attempt: ${intentoError?.message ?? "no row returned"}`

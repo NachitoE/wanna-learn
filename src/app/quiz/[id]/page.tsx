@@ -24,7 +24,8 @@ function QuizPageInner() {
 
   // Anything that is not a real quiz id is simply not found.
   if (!quizId || !UUID_RE.test(quizId)) return <QuizNotFound />;
-  return <RealQuiz quizId={quizId} />;
+  // key: navigating to another quiz must reset answers/results/hints/key.
+  return <RealQuiz key={quizId} quizId={quizId} />;
 }
 
 function QuizNotFound() {
@@ -85,9 +86,12 @@ interface AttemptResultItem {
 }
 
 interface AttemptResponse {
+  ok?: boolean;
   intentoId?: string;
   scorePct?: number;
   results?: AttemptResultItem[];
+  /** True when the server returned an already-recorded attempt (retry dedupe). */
+  deduplicated?: boolean;
 }
 
 function normalizeOptions(value: unknown): string[] | null {
@@ -128,6 +132,74 @@ function formatAnswer(value: unknown, trueLabel: string, falseLabel: string): st
   return String(value);
 }
 
+function quizStorageKey(quizId: string) {
+  return `wl-quiz-answers:${quizId}`;
+}
+
+/** One idempotency key per attempt mounting; reused across submit retries. */
+function newIdempotencyKey(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  return `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function firstUnansweredIndex(
+  questions: RealQuestion[],
+  answers: Record<string, string | boolean>,
+): number {
+  const idx = questions.findIndex((q) => {
+    const value = answers[q.id];
+    return value === undefined || value === "";
+  });
+  return idx === -1 ? Math.max(questions.length - 1, 0) : idx;
+}
+
+/**
+ * Reads persisted progress from sessionStorage, keeping only answers whose
+ * ids still exist in the loaded questions and clamping currentIndex.
+ */
+function readStoredQuizProgress(
+  quizId: string,
+  questions: RealQuestion[],
+): { answers: Record<string, string | boolean>; currentIndex: number } | null {
+  try {
+    const raw = sessionStorage.getItem(quizStorageKey(quizId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      answers?: unknown;
+      currentIndex?: unknown;
+    } | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    const rawAnswers = parsed.answers;
+    if (!rawAnswers || typeof rawAnswers !== "object" || Array.isArray(rawAnswers)) {
+      return null;
+    }
+    const validIds = new Set(questions.map((q) => q.id));
+    const answers: Record<string, string | boolean> = {};
+    for (const [id, value] of Object.entries(rawAnswers)) {
+      if (!validIds.has(id)) continue;
+      if (typeof value === "string" || typeof value === "boolean") {
+        answers[id] = value;
+      }
+    }
+    const storedIndex =
+      typeof parsed.currentIndex === "number" && Number.isFinite(parsed.currentIndex)
+        ? Math.trunc(parsed.currentIndex)
+        : 0;
+    const currentIndex =
+      questions.length > 0
+        ? Math.min(Math.max(storedIndex, 0), questions.length - 1)
+        : 0;
+    return { answers, currentIndex };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Real quiz player: loads preguntas WITHOUT `respuesta_correcta` (grading is
  * server-side), collects every answer, then submits once via
@@ -150,6 +222,14 @@ function RealQuiz({ quizId }: { quizId: string }) {
   const [hintLoading, setHintLoading] = useState<Record<string, boolean>>({});
   const [hintOpen, setHintOpen] = useState<Record<string, boolean>>({});
   const fetchingHintsRef = useRef<Set<string>>(new Set());
+  // One idempotency key per mount: submit retries reuse it (server dedupes);
+  // reset to a fresh key only after a successful submit.
+  const idempotencyKeyRef = useRef<string | null>(null);
+  if (idempotencyKeyRef.current === null) {
+    idempotencyKeyRef.current = newIdempotencyKey();
+  }
+  // Index to scroll to after restoring persisted progress (consumed once).
+  const pendingScrollIndexRef = useRef<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -179,16 +259,21 @@ function RealQuiz({ quizId }: { quizId: string }) {
           chunk_ids: unknown;
         }>;
         if (!cancelled) {
-          setQuestions(
-            rows.map((row) => ({
-              id: row.id,
-              tipo: row.tipo,
-              enunciado: row.enunciado,
-              opciones: normalizeOptions(row.opciones),
-              concepto: typeof row.concepto === "string" ? row.concepto : null,
-              chunkIds: normalizeChunkIds(row.chunk_ids),
-            })),
-          );
+          const loadedQuestions = rows.map((row) => ({
+            id: row.id,
+            tipo: row.tipo,
+            enunciado: row.enunciado,
+            opciones: normalizeOptions(row.opciones),
+            concepto: typeof row.concepto === "string" ? row.concepto : null,
+            chunkIds: normalizeChunkIds(row.chunk_ids),
+          }));
+          // Restore persisted progress (ids validated against loaded questions).
+          const stored = readStoredQuizProgress(quizId, loadedQuestions);
+          if (stored) {
+            setAnswers(stored.answers);
+            pendingScrollIndexRef.current = stored.currentIndex;
+          }
+          setQuestions(loadedQuestions);
         }
       } catch {
         if (!cancelled) setLoadError(true);
@@ -202,6 +287,35 @@ function RealQuiz({ quizId }: { quizId: string }) {
       cancelled = true;
     };
   }, [quizId]);
+
+  // Persist answers + current index on change (sessionStorage survives a
+  // reload or in-tab navigation, not a new tab). Skipped while loading (so
+  // stored progress is never wiped before restore) and after submit.
+  useEffect(() => {
+    if (loading || result || questions.length === 0) return;
+    try {
+      const currentIndex = firstUnansweredIndex(questions, answers);
+      sessionStorage.setItem(
+        quizStorageKey(quizId),
+        JSON.stringify({ answers, currentIndex }),
+      );
+    } catch {
+      // Storage unavailable/full: progress simply stays in memory.
+    }
+  }, [answers, questions, loading, result, quizId]);
+
+  // Resume where the user left off: scroll once to the restored question.
+  useEffect(() => {
+    const index = pendingScrollIndexRef.current;
+    if (index === null || questions.length === 0 || result) return;
+    pendingScrollIndexRef.current = null;
+    if (index > 0) {
+      const target = questions[Math.min(index, questions.length - 1)];
+      document
+        .getElementById(`question-${target.id}`)
+        ?.scrollIntoView({ block: "start" });
+    }
+  }, [questions, result]);
 
   const resultById = useMemo(() => {
     const map = new Map<string, AttemptResultItem>();
@@ -222,8 +336,10 @@ function RealQuiz({ quizId }: { quizId: string }) {
    * NotebookLM-style hint: shows a short excerpt of the first cited source
    * chunk (the user's own material, fetched via the browser client under
    * RLS) — or the question's `concepto` when no chunk is available.
-   * Never touches `respuesta_correcta` / accepted answers. Fetched once
-   * per question and cached in state; afterwards the button only toggles.
+   * Never touches `respuesta_correcta` / accepted answers. Successful
+   * fetches are cached in state; a FAILED fetch is not cached, so closing
+   * and reopening the hint retries it (the `concepto` fallback is shown
+   * from the question itself in the meantime).
    */
   const toggleHint = async (question: RealQuestion) => {
     if (hintOpen[question.id]) {
@@ -235,8 +351,16 @@ function RealQuiz({ quizId }: { quizId: string }) {
 
     fetchingHintsRef.current.add(question.id);
     setHintLoading((prev) => ({ ...prev, [question.id]: true }));
+    const clearHintCacheEntry = () =>
+      setHints((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
     try {
       let text = question.concepto?.trim() ?? "";
+      let fetchFailed = false;
       if (question.chunkIds.length > 0 && isSupabaseConfigured) {
         try {
           const supabase = createClient();
@@ -244,7 +368,8 @@ function RealQuiz({ quizId }: { quizId: string }) {
             .from("chunks")
             .select("id,contenido")
             .in("id", question.chunkIds);
-          if (!error && data) {
+          if (error) throw error;
+          if (data) {
             const byId = new Map(data.map((row) => [row.id, row.contenido]));
             for (const chunkId of question.chunkIds) {
               const contenido = byId.get(chunkId);
@@ -255,10 +380,19 @@ function RealQuiz({ quizId }: { quizId: string }) {
             }
           }
         } catch {
-          // Fall back to `concepto` below.
+          // Fetch failed: show `concepto` via the render fallback, but do
+          // not cache the failure — reopening the hint must retry.
+          fetchFailed = true;
         }
       }
-      setHints((prev) => ({ ...prev, [question.id]: text }));
+      if (fetchFailed) {
+        clearHintCacheEntry();
+      } else {
+        setHints((prev) => ({ ...prev, [question.id]: text }));
+      }
+    } catch {
+      // Unexpected failure: never cache a failed fetch as an empty hint.
+      clearHintCacheEntry();
     } finally {
       fetchingHintsRef.current.delete(question.id);
       setHintLoading((prev) => ({ ...prev, [question.id]: false }));
@@ -278,6 +412,7 @@ function RealQuiz({ quizId }: { quizId: string }) {
             preguntaId: q.id,
             answer: answers[q.id] ?? null,
           })),
+          idempotencyKey: idempotencyKeyRef.current,
         }),
       });
       let data: AttemptResponse = {};
@@ -294,6 +429,14 @@ function RealQuiz({ quizId }: { quizId: string }) {
         setSubmitError("generic");
         return;
       }
+      // Successful submit (fresh or deduplicated): clear persisted progress
+      // and rotate the key so the next attempt cycle inserts a new intento.
+      try {
+        sessionStorage.removeItem(quizStorageKey(quizId));
+      } catch {
+        // Storage unavailable: nothing persisted to clear.
+      }
+      idempotencyKeyRef.current = newIdempotencyKey();
       setResult(data);
     } catch {
       setSubmitError("generic");
@@ -444,7 +587,7 @@ function RealQuiz({ quizId }: { quizId: string }) {
           const isHintOpen = hintOpen[question.id] === true;
           const hintPanelId = `hint-${question.id}`;
           return (
-          <section key={question.id}>
+          <section key={question.id} id={`question-${question.id}`}>
             <p className="text-xs text-zinc-500">
               {t.progress} {i + 1} {t.of} {questions.length} · {typeLabelFor(question.tipo)}
             </p>
@@ -471,7 +614,9 @@ function RealQuiz({ quizId }: { quizId: string }) {
                     <p className="mt-1 whitespace-pre-wrap">
                       {hintLoading[question.id]
                         ? hintLabels.loadingHint
-                        : hints[question.id] || hintLabels.hintUnavailable}
+                        : hints[question.id] ||
+                          question.concepto?.trim() ||
+                          hintLabels.hintUnavailable}
                     </p>
                   </div>
                 )}

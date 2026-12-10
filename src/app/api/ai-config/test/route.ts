@@ -97,8 +97,11 @@ export async function POST(request: Request) {
     try {
       const client = createAiClient({ baseUrl, apiKey, modeloChat });
       await client.chatText([{ role: "user", content: "ping" }], {
-        maxTokens: 8,
-        timeoutMs: 15000,
+        // Reasoning models can spend a tiny budget entirely on reasoning
+        // tokens and return empty content; 512 leaves enough headroom while
+        // still being a single small request.
+        maxTokens: 512,
+        timeoutMs: 30000,
       });
       return Response.json({ ok: true });
     } catch (error) {

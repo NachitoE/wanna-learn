@@ -8,7 +8,9 @@ export interface Source {
   kind: SourceKind;
   title: string;
   body?: string;
-  status: "ready" | "processing";
+  status: "ready" | "processing" | "error";
+  /** Ingestion error (`fuentes.error_ingesta`) when `status === "error"`. */
+  error?: string | null;
   /** Stored tags (`fuentes.tags`, Obsidian-style `#tag`); undefined when none. */
   tags?: string[];
 }

@@ -15,6 +15,7 @@ import {
   normalizeTagList,
   parseFrontmatter,
   serializeFrontmatter,
+  tagMatchesFilter,
   unionTags,
   type FrontmatterMeta,
 } from "@/lib/md/frontmatter";
@@ -49,13 +50,14 @@ function effectiveTags(source: Source, bodyOverride?: string): string[] {
   return unionTags(normalizeTagList(parsed.meta.tags), extractInlineTags(parsed.body), source.tags);
 }
 
-/** Explorer filter: active tag (exact, case-insensitive) + free search. */
+/** Explorer filter: active tag (Obsidian nested inheritance: `inbox`
+ *  also matches `inbox/to-read`) + free search. */
 function sourceMatchesFilter(
   source: Source,
   activeTag: string | null,
   query: string,
 ): boolean {
-  if (activeTag && !effectiveTags(source).some((tag) => tag.toLowerCase() === activeTag.toLowerCase())) {
+  if (activeTag && !effectiveTags(source).some((tag) => tagMatchesFilter(tag, activeTag))) {
     return false;
   }
   const q = query.trim().toLowerCase();
@@ -150,6 +152,17 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   // Upload sections are enabled only with a session (the ingest API is
   // authenticated); anonymous users see a login hint instead.
   const [isAuthed, setIsAuthed] = useState(false);
+  // Failed-ingestion warning banner (session-only dismissal) + retry state.
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
+  const [retryAiBlocked, setRetryAiBlocked] = useState(false);
+  // Fallback failed list from GET /api/sources/failed, keyed by source id.
+  // The store (fuentes.estado_ingesta) is primary; this only covers ids the
+  // store snapshot missed an `error` state for.
+  const [remoteFailed, setRemoteFailed] = useState<
+    Record<string, { titulo: string; error: string | null; materiaId: string | null }>
+  >({});
 
   useEffect(() => {
     if (!isSupabaseConfigured) return;
@@ -174,6 +187,43 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     };
   }, []);
 
+  // Cross-check failed ingestions against GET /api/sources/failed on mount
+  // (once authenticated). A 401/404/other failure is ignored — the store
+  // mapping stays the primary source for the banner/explorer.
+  useEffect(() => {
+    if (!isAuthed) return;
+    let active = true;
+    void fetch("/api/sources/failed")
+      .then(async (res) => {
+        if (!active || !res.ok) return;
+        const data = (await res.json().catch(() => null)) as {
+          sources?: Array<{
+            id?: string;
+            titulo?: string;
+            error_ingesta?: string | null;
+            materia_id?: string | null;
+          }>;
+        } | null;
+        if (!active || !data?.sources) return;
+        const map: typeof remoteFailed = {};
+        for (const source of data.sources) {
+          if (!source?.id) continue;
+          map[source.id] = {
+            titulo: source.titulo ?? "",
+            error: source.error_ingesta ?? null,
+            materiaId: source.materia_id ?? null,
+          };
+        }
+        if (Object.keys(map).length > 0) setRemoteFailed(map);
+      })
+      .catch(() => {
+        // Endpoint unavailable/401: store data remains authoritative.
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAuthed]);
+
   const allSources = useMemo(
     () =>
       subject?.topics.flatMap((topic) =>
@@ -182,6 +232,18 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
     [subject],
   );
   const selected = allSources.find((s) => s.id === (selectedId ?? firstSource?.id));
+
+  // Failed ingestion: store `error` state is primary; the /failed endpoint
+  // map is only a fallback for ids the store snapshot missed.
+  const isFailedSource = (s: Source): boolean =>
+    s.status === "error" || Boolean(remoteFailed[s.id]);
+  const failedErrorFor = (s: Source): string | null =>
+    s.status === "error"
+      ? (s.error ?? remoteFailed[s.id]?.error ?? null)
+      : (remoteFailed[s.id]?.error ?? s.error ?? null);
+  const failedSources = allSources.filter(isFailedSource);
+  const statusLabelFor = (s: Source): string =>
+    isFailedSource(s) ? t.errorStatus : s.status === "ready" ? t.ready : t.processing;
 
   // Switching materia = switching vault: drop the previous materia's tabs,
   // selection and workspace popover so only its context remains visible.
@@ -291,6 +353,47 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
   const openSource = (id: string) => {
     setSelectedId(id);
     setOpenTabIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+  };
+
+  // Retry ingestion for one failed source. On success the store is refreshed
+  // (banner/explorer derive from it) and any fallback entry for the id is
+  // dropped so the stale endpoint snapshot cannot keep it flagged failed.
+  const handleRetryIngest = async (sourceId: string) => {
+    if (retryingId) return;
+    setRetryingId(sourceId);
+    setRetryError(null);
+    setRetryAiBlocked(false);
+    try {
+      const res = await fetch(`/api/sources/${sourceId}/retry-ingest`, { method: "POST" });
+      let data: { ok?: boolean; error?: string } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        // non-JSON body: status mapping below still applies
+      }
+      if (res.status === 503) {
+        setRetryAiBlocked(true);
+        return;
+      }
+      if (!res.ok || data.ok === false) {
+        setRetryError(data.error ?? t.retryFailed);
+        // A 502 marks the fuente with a fresh error_ingesta server-side;
+        // refresh so the banner/explorer show the new message.
+        await refreshSubjects().catch(() => undefined);
+        return;
+      }
+      setRemoteFailed((prev) => {
+        if (!prev[sourceId]) return prev;
+        const next = { ...prev };
+        delete next[sourceId];
+        return next;
+      });
+      await refreshSubjects().catch(() => undefined);
+    } catch {
+      setRetryError(t.retryFailed);
+    } finally {
+      setRetryingId(null);
+    }
   };
 
   const closeTab = (id: string) => {
@@ -888,11 +991,14 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                     <ul className="mb-1 ml-2 space-y-px border-l border-zinc-200 pl-2 dark:border-zinc-800">
                       {visibleSources.map((source: Source) => {
                         const tags = effectiveTags(source);
+                        const failed = isFailedSource(source);
+                        const failedError = failed ? failedErrorFor(source) : null;
                         return (
                           <li key={source.id} className="py-px">
                             <button
                               type="button"
                               onClick={() => openSource(source.id)}
+                              title={failed ? failedError ?? t.errorStatus : source.title}
                               className={`flex w-full items-center gap-1.5 rounded-sm px-1.5 py-1 text-left text-[13px] leading-5 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
                                 selected?.id === source.id
                                   ? "bg-blue-600/10 font-medium text-blue-700 dark:bg-blue-400/10 dark:text-blue-300"
@@ -902,13 +1008,40 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                               <span
                                 aria-hidden="true"
                                 className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                  source.status === "ready" ? "bg-emerald-500" : "bg-amber-400"
+                                  failed
+                                    ? "bg-red-500"
+                                    : source.status === "ready"
+                                      ? "bg-emerald-500"
+                                      : "bg-amber-400"
                                 }`}
                               />
                               <span className="shrink-0 text-[10px] text-zinc-400">
                                 {kindLabel(source.kind)}
                               </span>
-                              <span className="truncate">{source.title}</span>
+                              <span className="flex min-w-0 flex-1 flex-col">
+                                <span className="flex min-w-0 items-center gap-1">
+                                  <span className="truncate" title={source.title}>
+                                    {source.title}
+                                  </span>
+                                  {failed && (
+                                    <span
+                                      aria-hidden="true"
+                                      title={t.errorStatus}
+                                      className="shrink-0 text-[11px] leading-none text-red-600 dark:text-red-400"
+                                    >
+                                      ⚠
+                                    </span>
+                                  )}
+                                </span>
+                                {failed && (
+                                  <span
+                                    title={failedError ?? undefined}
+                                    className="truncate text-[11px] font-normal leading-4 text-red-600 dark:text-red-400"
+                                  >
+                                    {failedError ?? t.errorStatus}
+                                  </span>
+                                )}
+                              </span>
                             </button>
                             {tags.length > 0 && (
                               <div className="flex flex-wrap gap-1 px-1.5 pb-0.5 pt-px">
@@ -916,7 +1049,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                                   <TagChip
                                     key={tag.toLowerCase()}
                                     tag={tag}
-                                    active={activeTag?.toLowerCase() === tag.toLowerCase()}
+                                    active={activeTag !== null && tagMatchesFilter(tag, activeTag)}
                                     onClick={() => toggleTagFilter(tag)}
                                   />
                                 ))}
@@ -957,6 +1090,79 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
 
         {/* Center: tabbed editor surface */}
         <section className="order-2 min-w-0 flex-1 overflow-hidden rounded-sm border border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/40 lg:order-3">
+          {/* Failed-ingestion warning: only for the current materia, derived
+              from the store (plus the /failed fallback map). Dismissal is
+              session state only — no persistence. */}
+          {!bannerDismissed && failedSources.length > 0 && (
+            <div
+              role="alert"
+              className="border-b border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-900 dark:border-red-900 dark:bg-red-950/60 dark:text-red-100"
+            >
+              <div className="flex items-start gap-2">
+                <p className="min-w-0 flex-1 font-medium">
+                  <span aria-hidden="true" className="mr-1 text-red-600 dark:text-red-400">
+                    ⚠
+                  </span>
+                  {t.failedFilesCount.replace("{count}", String(failedSources.length))}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setBannerDismissed(true)}
+                  aria-label={t.dismiss}
+                  title={t.dismiss}
+                  className="shrink-0 rounded-sm px-1.5 leading-5 text-red-700 hover:bg-red-100 dark:text-red-300 dark:hover:bg-red-900/60"
+                >
+                  ×
+                </button>
+              </div>
+              <ul className="mt-1 space-y-1">
+                {failedSources.slice(0, 3).map((source) => {
+                  const err = failedErrorFor(source);
+                  return (
+                    <li key={source.id} className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openSource(source.id)}
+                        title={source.title}
+                        className="min-w-0 max-w-[45%] truncate font-medium hover:underline"
+                      >
+                        {source.title}
+                      </button>
+                      {err && (
+                        <span title={err} className="min-w-0 flex-1 truncate text-[12px] text-red-700 dark:text-red-300">
+                          {err}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleRetryIngest(source.id)}
+                        disabled={retryingId !== null}
+                        className="ml-auto shrink-0 rounded-sm bg-red-600 px-2.5 py-1 text-[12px] font-medium text-white hover:bg-red-500 disabled:opacity-50 dark:bg-red-500 dark:hover:bg-red-400"
+                      >
+                        {retryingId === source.id ? t.retrying : t.retry}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+              {failedSources.length > 3 && (
+                <p className="mt-1 text-[11px] text-red-700 dark:text-red-300">
+                  +{failedSources.length - 3}
+                </p>
+              )}
+              {retryAiBlocked && (
+                <p className="mt-1.5 text-[12px]">
+                  {t.retryAiNotConfigured}{" "}
+                  <Link href="/settings" className="font-medium underline">
+                    {t.settings}
+                  </Link>
+                </p>
+              )}
+              {!retryAiBlocked && retryError && (
+                <p className="mt-1.5 text-[12px]">{retryError}</p>
+              )}
+            </div>
+          )}
           {selected ? (
             <>
               {/* Open-file tabs */}
@@ -999,14 +1205,28 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
               <div className="p-3">
                 <div className="mb-3 flex flex-wrap items-center gap-2">
                   <h2 className="text-sm font-semibold">{selected.title}</h2>
-                  <span className="rounded-full bg-zinc-200/70 px-2 py-0.5 text-[11px] dark:bg-zinc-800">
-                    {kindLabel(selected.kind)} · {selected.status === "ready" ? t.ready : t.processing}
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] ${
+                      isFailedSource(selected)
+                        ? "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200"
+                        : "bg-zinc-200/70 dark:bg-zinc-800"
+                    }`}
+                  >
+                    {kindLabel(selected.kind)} · {statusLabelFor(selected)}
                   </span>
+                  {isFailedSource(selected) && failedErrorFor(selected) && (
+                    <span
+                      title={failedErrorFor(selected) ?? undefined}
+                      className="max-w-full truncate text-[11px] text-red-600 dark:text-red-400"
+                    >
+                      {failedErrorFor(selected)}
+                    </span>
+                  )}
                   {effectiveTags(selected, selected.kind === "note" ? draft ?? undefined : undefined).map((tag) => (
                     <TagChip
                       key={tag.toLowerCase()}
                       tag={tag}
-                      active={activeTag?.toLowerCase() === tag.toLowerCase()}
+                      active={activeTag !== null && tagMatchesFilter(tag, activeTag)}
                       onClick={() => toggleTagFilter(tag)}
                     />
                   ))}
@@ -1123,6 +1343,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                       onChange={setDraft}
                       ariaLabel={selected.title}
                       autoFocus={pendingEditorFocusId === selected.id}
+                      hideFrontmatter={propsOpen}
                     />
                     <div className="mt-2 flex items-center gap-3">
                       <button
@@ -1346,7 +1567,7 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
                     </p>
                     <p>
                       {kindLabel(selected.kind)} ·{" "}
-                      {selected.status === "ready" ? t.ready : t.processing}
+                      {statusLabelFor(selected)}
                     </p>
                   </div>
                 )}
@@ -1377,10 +1598,14 @@ export function Workspace({ subjectId: subjectIdProp }: { subjectId?: string } =
             <span
               aria-hidden="true"
               className={`h-1.5 w-1.5 rounded-full ${
-                selected.status === "ready" ? "bg-emerald-500" : "bg-amber-400"
+                isFailedSource(selected)
+                  ? "bg-red-500"
+                  : selected.status === "ready"
+                    ? "bg-emerald-500"
+                    : "bg-amber-400"
               }`}
             />
-            {kindLabel(selected.kind)} · {selected.status === "ready" ? t.ready : t.processing}
+            {kindLabel(selected.kind)} · {statusLabelFor(selected)}
           </span>
         )}
         <span className="ml-auto flex items-center gap-3">

@@ -240,7 +240,15 @@ async function fetchRemoteSubjects(supabase: RemoteClient, userId: string): Prom
       kind: kindForTipo(fuente.tipo),
       title: fuente.titulo,
       body: fuente.md_content ?? fuente.extracted_md ?? undefined,
-      status: fuente.estado_ingesta === "lista" ? "ready" : "processing",
+      status:
+        fuente.estado_ingesta === "lista"
+          ? "ready"
+          : fuente.estado_ingesta === "error"
+            ? "error"
+            : "processing",
+      ...(fuente.estado_ingesta === "error"
+        ? { error: fuente.error_ingesta ?? null }
+        : {}),
       ...(storedTags.length > 0 ? { tags: storedTags } : {}),
     };
     if (fuente.tema_id) {

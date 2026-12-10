@@ -189,20 +189,32 @@ export function createAiClient(config: AiClientConfig): AiClient {
     const first = Array.isArray(choices) ? choices[0] : undefined;
     const content = (first as { message?: { content?: unknown } })?.message
       ?.content;
-    if (typeof content === "string") return content;
+    if (typeof content === "string" && content !== "") return content;
     // Some compatible providers return content parts.
     if (Array.isArray(content)) {
-      return content
+      const joined = content
         .map((part) =>
           typeof part === "object" && part !== null && "text" in part
             ? String((part as { text?: unknown }).text ?? "")
             : ""
         )
         .join("");
+      if (joined !== "") return joined;
+    }
+    // Reasoning models (e.g. Muse Ember on OpenRouter) can spend the whole
+    // output budget on reasoning and return content=null with
+    // finish_reason="length". Surface that plainly instead of dumping the
+    // raw provider payload into the UI.
+    const finishReason = (
+      first as { finish_reason?: unknown; native_finish_reason?: unknown }
+    )?.finish_reason ?? (first as { native_finish_reason?: unknown })?.native_finish_reason;
+    if (finishReason === "length") {
+      throw new AiProviderError(
+        "Model returned no content: it hit max_output_tokens while reasoning. Increase maxTokens or use a non-reasoning chat model."
+      );
     }
     throw new AiProviderError(
-      "AI provider response has no choices[0].message.content.",
-      { bodyExcerpt: excerpt(JSON.stringify(payload ?? ""), apiKey) }
+      "AI provider response has no choices[0].message.content."
     );
   }
 
